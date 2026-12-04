@@ -86,11 +86,11 @@ pub struct BobSignalProtocolParameters<'a> {
     our_signed_pre_key_pair: KeyPair,
     our_one_time_pre_key_pair: Option<KeyPair>,
     our_ratchet_key_pair: KeyPair,
-    our_kyber_pre_key_pair: kem::KeyPair,
+    our_kyber_pre_key_pair: Option<kem::KeyPair>,
 
     their_identity_key: IdentityKey,
     their_base_key: PublicKey,
-    their_kyber_ciphertext: &'a kem::SerializedCiphertext,
+    their_kyber_ciphertext: Option<&'a kem::SerializedCiphertext>,
 }
 
 impl<'a> BobSignalProtocolParameters<'a> {
@@ -110,10 +110,31 @@ impl<'a> BobSignalProtocolParameters<'a> {
             our_signed_pre_key_pair,
             our_one_time_pre_key_pair,
             our_ratchet_key_pair,
-            our_kyber_pre_key_pair,
+            our_kyber_pre_key_pair: Some(our_kyber_pre_key_pair),
             their_identity_key,
             their_base_key,
-            their_kyber_ciphertext,
+            their_kyber_ciphertext: Some(their_kyber_ciphertext),
+        }
+    }
+
+    /// KC-COMPAT: Constructor for X3DH (pre-Kyber) sessions from v1 peers.
+    pub fn new_without_kyber(
+        our_identity_key_pair: IdentityKeyPair,
+        our_signed_pre_key_pair: KeyPair,
+        our_one_time_pre_key_pair: Option<KeyPair>,
+        our_ratchet_key_pair: KeyPair,
+        their_identity_key: IdentityKey,
+        their_base_key: PublicKey,
+    ) -> Self {
+        Self {
+            our_identity_key_pair,
+            our_signed_pre_key_pair,
+            our_one_time_pre_key_pair,
+            our_ratchet_key_pair,
+            our_kyber_pre_key_pair: None,
+            their_identity_key,
+            their_base_key,
+            their_kyber_ciphertext: None,
         }
     }
 
@@ -138,8 +159,8 @@ impl<'a> BobSignalProtocolParameters<'a> {
     }
 
     #[inline]
-    pub fn our_kyber_pre_key_pair(&self) -> &kem::KeyPair {
-        &self.our_kyber_pre_key_pair
+    pub fn our_kyber_pre_key_pair(&self) -> Option<&kem::KeyPair> {
+        self.our_kyber_pre_key_pair.as_ref()
     }
 
     #[inline]
@@ -153,7 +174,7 @@ impl<'a> BobSignalProtocolParameters<'a> {
     }
 
     #[inline]
-    pub fn their_kyber_ciphertext(&self) -> &kem::SerializedCiphertext {
+    pub fn their_kyber_ciphertext(&self) -> Option<&kem::SerializedCiphertext> {
         self.their_kyber_ciphertext
     }
 }

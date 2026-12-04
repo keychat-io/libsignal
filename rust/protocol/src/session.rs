@@ -101,15 +101,8 @@ async fn process_prekey_impl(
 
     // Check this *after* looking for an existing session; since we have already performed XDH for
     // such a session, enforcing PQXDH *now* would be silly.
-    if message.message_version() == CIPHERTEXT_MESSAGE_PRE_KYBER_VERSION {
-        // Specifically return InvalidMessage here rather than LegacyCiphertextVersion; the Signal
-        // Android app treats LegacyCiphertextVersion as a structural issue rather than a retryable
-        // one, and won't cause the sender and receiver to move over to a PQXDH session.
-        return Err(SignalProtocolError::InvalidMessage(
-            CiphertextMessageType::PreKey,
-            "X3DH no longer supported",
-        ));
-    }
+    // KC-COMPAT: Allow X3DH pre-Kyber messages from v1 peers.
+    let is_x3dh = message.message_version() == CIPHERTEXT_MESSAGE_PRE_KYBER_VERSION;
 
     let our_signed_pre_key_pair = signed_prekey_store
         .get_signed_pre_key(message.signed_pre_key_id())
@@ -117,23 +110,29 @@ async fn process_prekey_impl(
         .key_pair()?;
 
     let our_kyber_pre_key_pair = if let Some(kyber_pre_key_id) = message.kyber_pre_key_id() {
-        kyber_prekey_store
+        Some(kyber_prekey_store
             .get_kyber_pre_key(kyber_pre_key_id)
             .await?
-            .key_pair()?
+            .key_pair()?)
+    } else if is_x3dh {
+        // KC-COMPAT: X3DH messages have no Kyber key — skip Kyber entirely.
+        None
     } else {
         return Err(SignalProtocolError::InvalidMessage(
             CiphertextMessageType::PreKey,
             "missing pq pre-key ID",
         ));
     };
-    let kyber_ciphertext =
-        message
+    let kyber_ciphertext = if is_x3dh {
+        None
+    } else {
+        Some(message
             .kyber_ciphertext()
             .ok_or(SignalProtocolError::InvalidMessage(
                 CiphertextMessageType::PreKey,
                 "missing pq ciphertext",
-            ))?;
+            ))?)
+    };
 
     let our_one_time_pre_key_pair = if let Some(pre_key_id) = message.pre_key_id() {
         log::info!("processing PreKey message from {remote_address}");
@@ -143,16 +142,27 @@ async fn process_prekey_impl(
         None
     };
 
-    let parameters = BobSignalProtocolParameters::new(
-        identity_store.get_identity_key_pair().await?,
-        our_signed_pre_key_pair, // signed pre key
-        our_one_time_pre_key_pair,
-        our_signed_pre_key_pair, // ratchet key
-        our_kyber_pre_key_pair,
-        *message.identity_key(),
-        *message.base_key(),
-        kyber_ciphertext,
-    );
+    let parameters = if is_x3dh {
+        BobSignalProtocolParameters::new_without_kyber(
+            identity_store.get_identity_key_pair().await?,
+            our_signed_pre_key_pair,
+            our_one_time_pre_key_pair,
+            our_signed_pre_key_pair, // ratchet key
+            *message.identity_key(),
+            *message.base_key(),
+        )
+    } else {
+        BobSignalProtocolParameters::new(
+            identity_store.get_identity_key_pair().await?,
+            our_signed_pre_key_pair,
+            our_one_time_pre_key_pair,
+            our_signed_pre_key_pair, // ratchet key
+            our_kyber_pre_key_pair.unwrap(),
+            *message.identity_key(),
+            *message.base_key(),
+            kyber_ciphertext.unwrap(),
+        )
+    };
 
     let mut new_session = ratchet::initialize_bob_session(&parameters)?;
 
@@ -195,11 +205,14 @@ pub async fn process_prekey_bundle<R: Rng + CryptoRng>(
         return Err(SignalProtocolError::SignatureValidationFailed);
     }
 
-    if !their_identity_key.public_key().verify_signature(
-        &bundle.kyber_pre_key_public()?.serialize(),
+    // Kyber signature verification — only if Kyber prekey is present (PQXDH)
+    if let (Some(kyber_public), Some(kyber_sig)) = (
+        bundle.kyber_pre_key_public()?,
         bundle.kyber_pre_key_signature()?,
     ) {
-        return Err(SignalProtocolError::SignatureValidationFailed);
+        if !their_identity_key.public_key().verify_signature(&kyber_public.serialize(), kyber_sig) {
+            return Err(SignalProtocolError::SignatureValidationFailed);
+        }
     }
 
     let mut session_record = session_store
@@ -215,42 +228,27 @@ pub async fn process_prekey_bundle<R: Rng + CryptoRng>(
 
     let our_identity_key_pair = identity_store.get_identity_key_pair().await?;
 
-    let mut parameters = AliceSignalProtocolParameters::new(
-        our_identity_key_pair,
-        our_base_key_pair,
-        *their_identity_key,
-        their_signed_prekey,
-        their_signed_prekey,
-        their_kyber_prekey.clone(),
-    );
-    if let Some(key) = bundle.pre_key_public()? {
-        parameters.set_their_one_time_pre_key(key);
+    if let Some(kyber_key) = their_kyber_prekey {
+        let mut parameters = AliceSignalProtocolParameters::new(
+            our_identity_key_pair, our_base_key_pair, *their_identity_key,
+            their_signed_prekey, their_signed_prekey, kyber_key.clone(),
+        );
+        if let Some(key) = bundle.pre_key_public()? { parameters.set_their_one_time_pre_key(key); }
+        let mut session = ratchet::initialize_alice_session(&parameters, csprng)?;
+        session.set_unacknowledged_pre_key_message(their_one_time_prekey_id, bundle.signed_pre_key_id()?, &our_base_key_pair.public_key, now);
+        if let Some(kyber_id) = bundle.kyber_pre_key_id()? { session.set_unacknowledged_kyber_pre_key_id(kyber_id); }
+        session.set_local_registration_id(identity_store.get_local_registration_id().await?);
+        session.set_remote_registration_id(bundle.registration_id()?);
+        identity_store.save_identity(remote_address, their_identity_key).await?;
+        session_record.promote_state(session);
+    } else {
+        let mut session = ratchet::initialize_alice_session_x3dh(&our_identity_key_pair, &our_base_key_pair, their_identity_key, their_signed_prekey, bundle.pre_key_public()?, csprng)?;
+        session.set_unacknowledged_pre_key_message(their_one_time_prekey_id, bundle.signed_pre_key_id()?, &our_base_key_pair.public_key, now);
+        session.set_local_registration_id(identity_store.get_local_registration_id().await?);
+        session.set_remote_registration_id(bundle.registration_id()?);
+        identity_store.save_identity(remote_address, their_identity_key).await?;
+        session_record.promote_state(session);
     }
-
-    let mut session = ratchet::initialize_alice_session(&parameters, csprng)?;
-
-    log::info!(
-        "set_unacknowledged_pre_key_message for: {} with preKeyId: {}",
-        remote_address,
-        their_one_time_prekey_id.map_or_else(|| "<none>".to_string(), |id| id.to_string())
-    );
-
-    session.set_unacknowledged_pre_key_message(
-        their_one_time_prekey_id,
-        bundle.signed_pre_key_id()?,
-        &our_base_key_pair.public_key,
-        now,
-    );
-    session.set_unacknowledged_kyber_pre_key_id(bundle.kyber_pre_key_id()?);
-
-    session.set_local_registration_id(identity_store.get_local_registration_id().await?);
-    session.set_remote_registration_id(bundle.registration_id()?);
-
-    identity_store
-        .save_identity(remote_address, their_identity_key)
-        .await?;
-
-    session_record.promote_state(session);
 
     session_store
         .store_session(remote_address, &session_record)

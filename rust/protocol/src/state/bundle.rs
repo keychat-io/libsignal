@@ -71,9 +71,9 @@ impl From<PreKeyBundle> for PreKeyBundleContent {
             signed_pre_key_public: Some(bundle.ec_signed_pre_key.public_key),
             signed_pre_key_signature: Some(bundle.ec_signed_pre_key.signature),
             identity_key: Some(bundle.identity_key),
-            kyber_pre_key_id: Some(bundle.kyber_pre_key.id),
-            kyber_pre_key_public: Some(bundle.kyber_pre_key.public_key),
-            kyber_pre_key_signature: Some(bundle.kyber_pre_key.signature),
+            kyber_pre_key_id: bundle.kyber_pre_key.as_ref().map(|k| k.id),
+            kyber_pre_key_public: bundle.kyber_pre_key.as_ref().map(|k| k.public_key.clone()),
+            kyber_pre_key_signature: bundle.kyber_pre_key.map(|k| k.signature),
         }
     }
 }
@@ -82,44 +82,38 @@ impl TryFrom<PreKeyBundleContent> for PreKeyBundle {
     type Error = SignalProtocolError;
 
     fn try_from(content: PreKeyBundleContent) -> Result<Self> {
-        PreKeyBundle::new(
-            content.registration_id.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("registration_id is required".to_string())
-            })?,
-            content.device_id.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("device_id is required".to_string())
-            })?,
-            content
-                .pre_key_id
-                .and_then(|id| content.pre_key_public.map(|public| (id, public))),
-            content.signed_pre_key_id.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("signed_pre_key_id is required".to_string())
-            })?,
-            content.signed_pre_key_public.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument(
-                    "signed_pre_key_public is required".to_string(),
-                )
-            })?,
-            content.signed_pre_key_signature.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument(
-                    "signed_pre_key_signature is required".to_string(),
-                )
-            })?,
-            content.kyber_pre_key_id.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("kyber_pre_key_id is required".to_string())
-            })?,
-            content.kyber_pre_key_public.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("kyber_pre_key_public is required".to_string())
-            })?,
-            content.kyber_pre_key_signature.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument(
-                    "kyber_pre_key_signature is required".to_string(),
-                )
-            })?,
-            content.identity_key.ok_or_else(|| {
-                SignalProtocolError::InvalidArgument("identity_key is required".to_string())
-            })?,
-        )
+        let registration_id = content.registration_id.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("registration_id is required".to_string())
+        })?;
+        let device_id = content.device_id.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("device_id is required".to_string())
+        })?;
+        let pre_key = content
+            .pre_key_id
+            .and_then(|id| content.pre_key_public.map(|public| (id, public)));
+        let signed_pre_key_id = content.signed_pre_key_id.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("signed_pre_key_id is required".to_string())
+        })?;
+        let signed_pre_key_public = content.signed_pre_key_public.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("signed_pre_key_public is required".to_string())
+        })?;
+        let signed_pre_key_signature = content.signed_pre_key_signature.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("signed_pre_key_signature is required".to_string())
+        })?;
+        let identity_key = content.identity_key.ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("identity_key is required".to_string())
+        })?;
+        if let (Some(kyber_id), Some(kyber_public), Some(kyber_sig)) = (
+            content.kyber_pre_key_id,
+            content.kyber_pre_key_public,
+            content.kyber_pre_key_signature,
+        ) {
+            PreKeyBundle::new(registration_id, device_id, pre_key, signed_pre_key_id,
+                signed_pre_key_public, signed_pre_key_signature, kyber_id, kyber_public, kyber_sig, identity_key)
+        } else {
+            PreKeyBundle::new_without_kyber(registration_id, device_id, pre_key, signed_pre_key_id,
+                signed_pre_key_public, signed_pre_key_signature, identity_key)
+        }
     }
 }
 
@@ -131,7 +125,7 @@ pub struct PreKeyBundle {
     pre_key_public: Option<PublicKey>,
     ec_signed_pre_key: SignedPreKey,
     identity_key: IdentityKey,
-    kyber_pre_key: KyberPreKey,
+    kyber_pre_key: Option<KyberPreKey>,
 }
 
 impl PreKeyBundle {
@@ -172,7 +166,37 @@ impl PreKeyBundle {
             pre_key_public,
             ec_signed_pre_key,
             identity_key,
-            kyber_pre_key,
+            kyber_pre_key: Some(kyber_pre_key),
+        })
+    }
+
+    /// Create a PreKeyBundle without Kyber prekey (X3DH-only, for v1 compatibility).
+    pub fn new_without_kyber(
+        registration_id: u32,
+        device_id: DeviceId,
+        pre_key: Option<(PreKeyId, PublicKey)>,
+        signed_pre_key_id: SignedPreKeyId,
+        signed_pre_key_public: PublicKey,
+        signed_pre_key_signature: Vec<u8>,
+        identity_key: IdentityKey,
+    ) -> Result<Self> {
+        let (pre_key_id, pre_key_public) = match pre_key {
+            None => (None, None),
+            Some((id, key)) => (Some(id), Some(key)),
+        };
+        let ec_signed_pre_key = SignedPreKey::new(
+            signed_pre_key_id,
+            signed_pre_key_public,
+            signed_pre_key_signature,
+        );
+        Ok(Self {
+            registration_id,
+            device_id,
+            pre_key_id,
+            pre_key_public,
+            ec_signed_pre_key,
+            identity_key,
+            kyber_pre_key: None,
         })
     }
 
@@ -208,16 +232,20 @@ impl PreKeyBundle {
         Ok(&self.identity_key)
     }
 
-    pub fn kyber_pre_key_id(&self) -> Result<KyberPreKeyId> {
-        Ok(self.kyber_pre_key.id)
+    pub fn kyber_pre_key_id(&self) -> Result<Option<KyberPreKeyId>> {
+        Ok(self.kyber_pre_key.as_ref().map(|k| k.id))
     }
 
-    pub fn kyber_pre_key_public(&self) -> Result<&kem::PublicKey> {
-        Ok(&self.kyber_pre_key.public_key)
+    pub fn kyber_pre_key_public(&self) -> Result<Option<&kem::PublicKey>> {
+        Ok(self.kyber_pre_key.as_ref().map(|k| &k.public_key))
     }
 
-    pub fn kyber_pre_key_signature(&self) -> Result<&[u8]> {
-        Ok(&self.kyber_pre_key.signature)
+    pub fn kyber_pre_key_signature(&self) -> Result<Option<&[u8]>> {
+        Ok(self.kyber_pre_key.as_ref().map(|k| k.signature.as_ref()))
+    }
+
+    pub fn has_kyber_pre_key(&self) -> bool {
+        self.kyber_pre_key.is_some()
     }
 
     pub fn modify<F>(self, modify: F) -> Result<Self>

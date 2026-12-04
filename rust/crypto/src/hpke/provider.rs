@@ -6,7 +6,7 @@
 use hkdf::Hkdf;
 use hpke_rs_crypto::error::Error as HpkeError;
 use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
-use hpke_rs_crypto::{CryptoRng, HpkeCrypto, HpkeTestRng, RngCore};
+use hpke_rs_crypto::{HpkeCrypto, HpkeTestRng, TryCryptoRng, TryRng};
 use libsignal_core::curve::{PrivateKey, PublicKey};
 use rand_core::{SeedableRng, TryRngCore};
 
@@ -199,21 +199,23 @@ impl Default for Rng {
     }
 }
 
-impl RngCore for Rng {
-    fn next_u32(&mut self) -> u32 {
-        self.rng.next_u32()
+impl TryRng for Rng {
+    type Error = <RngImpl as TryRngCore>::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.rng.try_next_u32()
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.rng.next_u64()
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.rng.try_next_u64()
     }
 
-    fn fill_bytes(&mut self, dst: &mut [u8]) {
-        self.rng.fill_bytes(dst);
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.rng.try_fill_bytes(dst)
     }
 }
 
-impl CryptoRng for Rng where RngImpl: CryptoRng {}
+impl TryCryptoRng for Rng where RngImpl: rand_core::CryptoRng {}
 
 impl HpkeTestRng for Rng {
     type Error = <RngImpl as TryRngCore>::Error;
