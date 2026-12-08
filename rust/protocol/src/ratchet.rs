@@ -102,10 +102,11 @@ pub(crate) fn initialize_alice_session<R: Rng + CryptoRng>(
     let (root_key, chain_key, pqr_key) = derive_keys(&secrets);
 
     let sending_ratchet_key = KeyPair::generate(&mut csprng);
-    let (sending_chain_root_key, sending_chain_chain_key) = root_key.create_chain(
-        parameters.their_ratchet_key(),
-        &sending_ratchet_key.private_key,
-    )?;
+    let (sending_chain_root_key, sending_chain_chain_key, sending_address_seed) = root_key
+        .create_chain_with_address_seed(
+            parameters.their_ratchet_key(),
+            &sending_ratchet_key.private_key,
+        )?;
 
     let self_session = local_identity == parameters.their_identity_key();
     let pqr_state = spqr::initial_state(spqr::Params {
@@ -137,6 +138,8 @@ pub(crate) fn initialize_alice_session<R: Rng + CryptoRng>(
     )
     .with_receiver_chain(parameters.their_ratchet_key(), &chain_key)
     .with_sender_chain(&sending_ratchet_key, &sending_chain_chain_key);
+    // KC-ADDR-V2: Alice's first receive address comes from her first chain.
+    session.set_sender_chain_address_seed(&sending_address_seed);
 
     session.set_kyber_ciphertext(kyber_ciphertext);
 

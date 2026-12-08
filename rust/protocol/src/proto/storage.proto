@@ -30,6 +30,11 @@ message SessionStructure {
     }
 
     repeated MessageKey message_keys = 4;
+
+    // KC-ADDR-V2: Keychat receive-address seed for this chain,
+    // HKDF(salt = root key before the step, ikm = DH, info = "keychat/addr/v2").
+    // Set only in PQXDH sessions; empty otherwise.
+    bytes keychat_address_seed = 100;
   }
 
   message PendingPreKey {

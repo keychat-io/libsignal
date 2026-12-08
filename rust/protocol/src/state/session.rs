@@ -340,6 +340,7 @@ impl SessionState {
             sender_ratchet_key_private: vec![],
             chain_key: Some(chain_key),
             message_keys: vec![],
+            keychat_address_seed: vec![],
         };
 
         self.session.receiver_chains.push(chain);
@@ -371,9 +372,44 @@ impl SessionState {
             sender_ratchet_key_private: sender.private_key.serialize().to_vec(),
             chain_key: Some(chain_key),
             message_keys: vec![],
+            keychat_address_seed: vec![],
         };
 
         self.session.sender_chain = Some(new_chain);
+    }
+
+    /// KC-ADDR-V2: whether this session derives Keychat receive addresses
+    /// from address seeds. Only PQXDH sessions (version 4) do; X3DH sessions
+    /// shared with 1.x keep the old derivation.
+    pub(crate) fn uses_keychat_address_v2(&self) -> bool {
+        self.session.session_version >= crate::protocol::CIPHERTEXT_MESSAGE_CURRENT_VERSION as u32
+    }
+
+    /// KC-ADDR-V2: record the address seed of the current sender chain.
+    pub(crate) fn set_sender_chain_address_seed(&mut self, seed: &[u8; 32]) {
+        if !self.uses_keychat_address_v2() {
+            return;
+        }
+        if let Some(chain) = self.session.sender_chain.as_mut() {
+            chain.keychat_address_seed = seed.to_vec();
+        }
+    }
+
+    /// KC-ADDR-V2: record the address seed of the receiver chain for `sender`.
+    pub(crate) fn set_receiver_chain_address_seed(&mut self, sender: &PublicKey, seed: &[u8; 32]) {
+        if !self.uses_keychat_address_v2() {
+            return;
+        }
+        let sender = sender.serialize();
+        if let Some(chain) = self
+            .session
+            .receiver_chains
+            .iter_mut()
+            .rev()
+            .find(|chain| chain.sender_ratchet_key[..] == sender[..])
+        {
+            chain.keychat_address_seed = seed.to_vec();
+        }
     }
 
     pub(crate) fn with_sender_chain(mut self, sender: &KeyPair, next_chain_key: &ChainKey) -> Self {
@@ -418,6 +454,7 @@ impl SessionState {
                 sender_ratchet_key_private: vec![],
                 chain_key: Some(chain_key),
                 message_keys: vec![],
+                keychat_address_seed: vec![],
             },
             Some(mut c) => {
                 c.chain_key = Some(chain_key);
