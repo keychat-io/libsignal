@@ -708,7 +708,8 @@ fn get_or_create_chain_key<R: Rng + CryptoRng>(
 
     let root_key = state.root_key()?;
     let our_ephemeral = state.sender_ratchet_private_key()?;
-    let receiver_chain = root_key.create_chain_with_address_seed(their_ephemeral, &our_ephemeral)?;
+    let receiver_chain =
+        root_key.create_chain_with_address_seed(their_ephemeral, &our_ephemeral)?;
     let our_new_ephemeral = KeyPair::generate(csprng);
     let sender_chain = receiver_chain
         .0

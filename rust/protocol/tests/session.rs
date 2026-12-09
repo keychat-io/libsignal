@@ -238,6 +238,127 @@ fn test_basic_prekey() -> TestResult {
 }
 
 #[test]
+fn keychat_address_seed_survives_ratchets_and_session_reload() -> TestResult {
+    async {
+        let mut csprng = OsRng.unwrap_err();
+        let device_id = DeviceId::new(1).unwrap();
+        let alice_address = ProtocolAddress::new("alice".to_owned(), device_id);
+        let bob_address = ProtocolAddress::new("bob".to_owned(), device_id);
+        let mut alice = TestStoreBuilder::new().store;
+        let mut bob_builder = TestStoreBuilder::new()
+            .with_pre_key(IdChoice::Next)
+            .with_signed_pre_key(IdChoice::Next)
+            .with_kyber_pre_key(IdChoice::Next);
+        let bundle = bob_builder.make_bundle_with_latest_keys(device_id);
+        let bob = &mut bob_builder.store;
+
+        process_prekey_bundle(
+            &bob_address,
+            &mut alice.session_store,
+            &mut alice.identity_store,
+            &bundle,
+            SystemTime::now(),
+            &mut csprng,
+        )
+        .await?;
+
+        async fn reload(
+            store: &mut InMemSignalProtocolStore,
+            peer: &ProtocolAddress,
+        ) -> Result<SessionRecord, SignalProtocolError> {
+            let before = store.load_session(peer).await?.expect("session");
+            let after = SessionRecord::deserialize(&before.serialize()?)?;
+            assert_eq!(
+                after.sender_chain_address_seed()?,
+                before.sender_chain_address_seed()?
+            );
+            assert_eq!(
+                after.latest_receiver_chain_address_seed()?,
+                before.latest_receiver_chain_address_seed()?
+            );
+
+            store.store_session(peer, &after).await?;
+            Ok(after)
+        }
+
+        let alice_initial = reload(&mut alice, &bob_address).await?;
+        assert_eq!(
+            alice_initial.session_version()?,
+            KYBER_AWARE_MESSAGE_VERSION
+        );
+        let alice_seed = alice_initial
+            .sender_chain_address_seed()?
+            .expect("Alice's first sender seed");
+        assert_eq!(alice_initial.latest_receiver_chain_address_seed()?, None);
+
+        let first = encrypt(&mut alice, &bob_address, "first").await?;
+        assert_eq!(decrypt(bob, &alice_address, &first).await?, b"first");
+        let bob_first = reload(bob, &alice_address).await?;
+        assert_eq!(bob_first.session_version()?, KYBER_AWARE_MESSAGE_VERSION);
+        assert_eq!(
+            bob_first.latest_receiver_chain_address_seed()?,
+            Some(alice_seed)
+        );
+        let bob_seed = bob_first
+            .sender_chain_address_seed()?
+            .expect("Bob's first sender seed");
+
+        let reply = encrypt(bob, &alice_address, "reply").await?;
+        assert_eq!(decrypt(&mut alice, &bob_address, &reply).await?, b"reply");
+        let alice_next = reload(&mut alice, &bob_address).await?;
+        assert_eq!(
+            alice_next.latest_receiver_chain_address_seed()?,
+            Some(bob_seed)
+        );
+        let alice_next_seed = alice_next
+            .sender_chain_address_seed()?
+            .expect("Alice's next sender seed");
+        assert_ne!(alice_next_seed, alice_seed);
+
+        for text in ["next", "same chain"] {
+            let message = encrypt(&mut alice, &bob_address, text).await?;
+            assert_eq!(
+                decrypt(bob, &alice_address, &message).await?,
+                text.as_bytes()
+            );
+            let bob_next = reload(bob, &alice_address).await?;
+            assert_eq!(
+                bob_next.latest_receiver_chain_address_seed()?,
+                Some(alice_next_seed)
+            );
+            assert_ne!(bob_next.sender_chain_address_seed()?, Some(bob_seed));
+            let alice_stored = reload(&mut alice, &bob_address).await?;
+            assert_eq!(
+                alice_stored.sender_chain_address_seed()?,
+                Some(alice_next_seed)
+            );
+        }
+
+        let bob_next_seed = bob
+            .load_session(&alice_address)
+            .await?
+            .expect("Bob's session")
+            .sender_chain_address_seed()?
+            .expect("Bob's next sender seed");
+        let last = encrypt(bob, &alice_address, "after reload").await?;
+        assert_eq!(
+            decrypt(&mut alice, &bob_address, &last).await?,
+            b"after reload"
+        );
+        assert_eq!(
+            reload(&mut alice, &bob_address)
+                .await?
+                .latest_receiver_chain_address_seed()?,
+            Some(bob_next_seed)
+        );
+
+        Ok(())
+    }
+    .now_or_never()
+    .expect("sync")
+}
+
+#[test]
 #[ignore = "slow to run locally"]
 fn test_chain_jump_over_limit() -> TestResult {
     let mut alice_store_builder = TestStoreBuilder::new();

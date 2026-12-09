@@ -283,6 +283,36 @@ mod tests {
     }
 
     #[test]
+    fn address_seed_root_and_chain_known_answer() -> Result<()> {
+        // The RFC 7748 section 6.1 X25519 test key pair and shared secret.
+        // The expected root and chain bytes are independently calculated with
+        // the original WhisperRatchet HKDF inputs and output split.
+        let private = PrivateKey::deserialize(
+            &hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .expect("hex"),
+        )?;
+        let public = PublicKey::deserialize(
+            &hex::decode("05de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .expect("hex"),
+        )?;
+        let (root, chain, seed) =
+            RootKey::new([7; 32]).create_chain_with_address_seed(&public, &private)?;
+        assert_eq!(
+            hex::encode(root.key()),
+            "664d836e8fea11db7f6fc7b4ad7abcc549dd15e96f26450923925ec49525c57d"
+        );
+        assert_eq!(
+            hex::encode(chain.key()),
+            "00c119922ce865eb2c337da9c33f814bc38a23d079d1645572c5028b847fc149"
+        );
+        assert_eq!(
+            hex::encode(seed),
+            "4f3d553f82212ec7f977e75dd2b8d1cb5af382f6bb9c285e6cebde6eae19db56"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_chain_key_derivation() -> Result<()> {
         let seed = [
             0x8au8, 0xb7, 0x2d, 0x6f, 0x4c, 0xc5, 0xac, 0x0d, 0x38, 0x7e, 0xaf, 0x46, 0x33, 0x78,
