@@ -25,6 +25,7 @@ INTENTIONALLY_MISSING_CRATES = {
     'rust/bridge/node/futures/tests-node-module',
     'rust/protocol/cross-version-testing',
     'rust/protocol/fuzz',
+    'rust/protocol/keychat-cross-version-testing',
 }
 mistakenly_included_crates = INTENTIONALLY_MISSING_CRATES & crate_members
 if len(mistakenly_included_crates) > 0:
