@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "libsignal-keychat-cross-version-testing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+current = { path = "..", package = "libsignal-protocol", features = ["keychat-legacy-x3dh"] }
+futures-util = "0.3"
+previous = { git = "https://github.com/keychat-io/libsignal.git", rev = "1cd2345e1624640a7fd24250e5c86b435f235c43", package = "libsignal-protocol" }
+rand = "0.9"
+
+previous-main = { git = "https://github.com/keychat-io/libsignal.git", rev = "19c08b87242ad499a1acd0ebd8aa5d62025dfa01", package = "libsignal-protocol" }
+
+[workspace]

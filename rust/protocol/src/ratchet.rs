@@ -4,6 +4,8 @@
 //
 
 mod keys;
+#[cfg(feature = "keychat-legacy-x3dh")]
+pub(crate) mod legacy_x3dh;
 
 use rand::{CryptoRng, Rng};
 
@@ -75,10 +77,11 @@ fn initialize_initiator_session<R: Rng + CryptoRng>(
     let local_identity = parameters.our_identity_key_pair().identity_key();
 
     let sending_ratchet_key = KeyPair::generate(csprng);
-    let (sending_chain_root_key, sending_chain_chain_key) = root_key.create_chain(
-        parameters.their_ratchet_key(),
-        &sending_ratchet_key.private_key,
-    )?;
+    let (sending_chain_root_key, sending_chain_chain_key, address_seed) = root_key
+        .create_chain_with_address_seed(
+            parameters.their_ratchet_key(),
+            &sending_ratchet_key.private_key,
+        )?;
 
     let pqr_state = spqr::initial_state(spqr::Params {
         auth_key: &pqr_key,
@@ -106,6 +109,7 @@ fn initialize_initiator_session<R: Rng + CryptoRng>(
     .with_receiver_chain(parameters.their_ratchet_key(), &chain_key)
     .with_sender_chain(&sending_ratchet_key, &sending_chain_chain_key);
 
+    session.set_sender_chain_address_seed(&address_seed);
     session.set_kyber_ciphertext(kyber_ciphertext);
 
     Ok(session)

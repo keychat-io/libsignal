@@ -71,9 +71,12 @@ impl From<PreKeyBundle> for PreKeyBundleContent {
             signed_pre_key_public: Some(bundle.ec_signed_pre_key.public_key),
             signed_pre_key_signature: Some(bundle.ec_signed_pre_key.signature),
             identity_key: Some(bundle.identity_key),
-            kyber_pre_key_id: Some(bundle.kyber_pre_key.id),
-            kyber_pre_key_public: Some(bundle.kyber_pre_key.public_key),
-            kyber_pre_key_signature: Some(bundle.kyber_pre_key.signature),
+            kyber_pre_key_id: bundle.kyber_pre_key.as_ref().map(|key| key.id),
+            kyber_pre_key_public: bundle
+                .kyber_pre_key
+                .as_ref()
+                .map(|key| key.public_key.clone()),
+            kyber_pre_key_signature: bundle.kyber_pre_key.map(|key| key.signature),
         }
     }
 }
@@ -129,7 +132,7 @@ pub struct PreKeyBundle {
     pre_key_public: Option<PublicKey>,
     ec_signed_pre_key: SignedPreKey,
     identity_key: IdentityKey,
-    kyber_pre_key: KyberPreKey,
+    kyber_pre_key: Option<KyberPreKey>,
 }
 
 impl PreKeyBundle {
@@ -170,7 +173,45 @@ impl PreKeyBundle {
             pre_key_public,
             ec_signed_pre_key,
             identity_key,
-            kyber_pre_key,
+            kyber_pre_key: Some(kyber_pre_key),
+        })
+    }
+
+    /// Explicitly construct a version-3 X3DH bundle for a Keychat 1.x peer.
+    /// The regular constructor and content builder continue to require Kyber.
+    #[cfg(feature = "keychat-legacy-x3dh")]
+    pub fn new_without_kyber(
+        registration_id: u32,
+        device_id: DeviceId,
+        pre_key: Option<(PreKeyId, PublicKey)>,
+        signed_pre_key_id: SignedPreKeyId,
+        signed_pre_key_public: PublicKey,
+        signed_pre_key_signature: Vec<u8>,
+        identity_key: IdentityKey,
+    ) -> Result<Self> {
+        let (pre_key_id, pre_key_public) = pre_key.unzip();
+        Ok(Self {
+            registration_id,
+            device_id,
+            pre_key_id,
+            pre_key_public,
+            ec_signed_pre_key: SignedPreKey::new(
+                signed_pre_key_id,
+                signed_pre_key_public,
+                signed_pre_key_signature,
+            ),
+            identity_key,
+            kyber_pre_key: None,
+        })
+    }
+
+    pub(crate) fn has_kyber_pre_key(&self) -> bool {
+        self.kyber_pre_key.is_some()
+    }
+
+    fn kyber_pre_key(&self) -> Result<&KyberPreKey> {
+        self.kyber_pre_key.as_ref().ok_or_else(|| {
+            SignalProtocolError::InvalidArgument("Kyber pre-key is required".to_owned())
         })
     }
 
@@ -207,15 +248,15 @@ impl PreKeyBundle {
     }
 
     pub fn kyber_pre_key_id(&self) -> Result<KyberPreKeyId> {
-        Ok(self.kyber_pre_key.id)
+        Ok(self.kyber_pre_key()?.id)
     }
 
     pub fn kyber_pre_key_public(&self) -> Result<&kem::PublicKey> {
-        Ok(&self.kyber_pre_key.public_key)
+        Ok(&self.kyber_pre_key()?.public_key)
     }
 
     pub fn kyber_pre_key_signature(&self) -> Result<&[u8]> {
-        Ok(&self.kyber_pre_key.signature)
+        Ok(&self.kyber_pre_key()?.signature)
     }
 
     pub fn modify<F>(self, modify: F) -> Result<Self>
