@@ -12,19 +12,28 @@ use base64::prelude::{
 use http::header::ACCEPT;
 use http::uri::PathAndQuery;
 use libsignal_core::{Aci, E164};
-use libsignal_keytrans::{AccountData, LastTreeHead, Versioned};
+use libsignal_keytrans::{AccountData, LastTreeHead};
 use libsignal_net::chat;
+use libsignal_net_grpc::proto::chat::services;
 use libsignal_protocol::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use super::{CONTENT_TYPE_JSON, CustomError, TryIntoResponse as _, WsConnection};
 use crate::api::keytrans::*;
-use crate::api::{RequestError, Unauth};
+use crate::api::{AllowRateLimitChallenges, RequestError, Unauth};
+use crate::grpc::GrpcServiceProvider;
+use crate::grpc::keytrans::KtOverGrpc;
 use crate::logging::DebugAsStrOrBytes;
 
 const SEARCH_PATH: &str = "/v1/key-transparency/search";
 const DISTINGUISHED_PATH: &str = "/v1/key-transparency/distinguished";
 const MONITOR_PATH: &str = "/v1/key-transparency/monitor";
+
+/// Key transparency requests are unauthenticated and thus cannot have challenges.
+///
+/// This is a free constant rather than an associated one (like the other services) because the KT
+/// implementation uses `dyn`, which isn't compatible with associated constants.
+const ALLOW_RATE_LIMIT_CHALLENGES: AllowRateLimitChallenges = AllowRateLimitChallenges::No;
 
 fn common_headers() -> http::HeaderMap {
     http::HeaderMap::from_iter([CONTENT_TYPE_JSON, (ACCEPT, CONTENT_TYPE_JSON.1)])
@@ -67,34 +76,25 @@ struct RawChatSearchRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_tree_head_size: Option<u64>,
     distinguished_tree_head_size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aci_version: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    e164_version: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    username_hash_version: Option<u32>,
 }
 
 impl RawChatSearchRequest {
     fn new(
-        aci: Versioned<&Aci>,
+        aci: &Aci,
         aci_identity_key: &PublicKey,
-        e164: Option<Versioned<&(E164, Vec<u8>)>>,
-        username_hash: Option<Versioned<&UsernameHash>>,
+        e164: Option<&(E164, Vec<u8>)>,
+        username_hash: Option<&UsernameHash>,
         last_tree_head_size: Option<u64>,
         distinguished_tree_head_size: u64,
     ) -> Self {
         Self {
-            aci: aci.item.as_chat_value(),
+            aci: aci.as_chat_value(),
             aci_identity_key: BASE64_STANDARD.encode(aci_identity_key.serialize()),
-            e164: e164.as_ref().map(|x| x.item.0.as_chat_value()),
-            username_hash: username_hash.as_ref().map(|x| x.item.as_chat_value()),
-            unidentified_access_key: e164.as_ref().map(|x| BASE64_STANDARD.encode(&x.item.1)),
+            e164: e164.as_ref().map(|x| x.0.as_chat_value()),
+            username_hash: username_hash.as_ref().map(|x| x.as_chat_value()),
+            unidentified_access_key: e164.as_ref().map(|x| BASE64_STANDARD.encode(&x.1)),
             last_tree_head_size,
             distinguished_tree_head_size,
-            aci_version: aci.version,
-            e164_version: e164.and_then(|x| x.version),
-            username_hash_version: username_hash.and_then(|x| x.version),
         }
     }
 }
@@ -267,7 +267,7 @@ impl<T: WsConnection> Unauth<T> {
         &self,
         request: chat::Request,
     ) -> Result<Vec<u8>, RequestError<Error>> {
-        log::debug!("{}", &request.path.as_str());
+        log::debug!("{}", request.path.as_str());
         log::debug!(
             "{:?}",
             DebugAsStrOrBytes(request.body.as_deref().unwrap_or_default())
@@ -281,20 +281,35 @@ impl<T: WsConnection> Unauth<T> {
             .await?;
         log::debug!(
             "{} {:?}, headers: {:?}, body: {}",
-            &response.status,
-            &response.message,
-            &response.headers,
+            response.status,
+            response.message,
+            response.headers,
             hex::encode({
                 let body_slice = response.body.as_deref().unwrap_or_default();
                 &body_slice[..body_slice.len().min(1024)]
             })
         );
-        let response: RawChatSerializedResponse = response
-            .try_into_response()
-            .map_err(|e| e.into_request_error(CustomError::no_custom_handling))?;
+        let response: RawChatSerializedResponse = response.try_into_response().map_err(|e| {
+            e.into_request_error(ALLOW_RATE_LIMIT_CHALLENGES, CustomError::no_custom_handling)
+        })?;
         BASE64_STANDARD_NO_PAD
             .decode(&response.serialized_response)
             .map_err(|_| RequestError::Other(Error::InvalidResponse("invalid base64".to_string())))
+    }
+}
+
+/// The gRPC request name *all three* KT methods look up, not just `search`.
+fn kt_grpc_message() -> &'static str {
+    services::KeyTransparencyQueryService::SearchV2.into()
+}
+
+impl<T: WsConnection> Unauth<T> {
+    fn kt_over_grpc(&self) -> Option<KtOverGrpc<impl GrpcServiceProvider>> {
+        let connection = self.grpc_service_to_use_instead(kt_grpc_message())?;
+        Some(KtOverGrpc {
+            connection,
+            offer_compression: self.offer_compression_for_key_transparency(),
+        })
     }
 }
 
@@ -302,13 +317,26 @@ impl<T: WsConnection> Unauth<T> {
 impl<T: WsConnection> LowLevelChatApi for Unauth<T> {
     async fn search(
         &self,
-        aci: Versioned<&Aci>,
+        aci: &Aci,
         aci_identity_key: &PublicKey,
-        e164: Option<Versioned<&(E164, Vec<u8>)>>,
-        username_hash: Option<Versioned<&UsernameHash<'_>>>,
+        e164: Option<&(E164, Vec<u8>)>,
+        username_hash: Option<&UsernameHash<'_>>,
         stored_account_data: Option<&AccountData>,
         distinguished_tree_head: &LastTreeHead,
     ) -> Result<Vec<u8>, RequestError<Error>> {
+        if let Some(grpc) = self.kt_over_grpc() {
+            return grpc
+                .search(
+                    aci,
+                    aci_identity_key,
+                    e164,
+                    username_hash,
+                    stored_account_data,
+                    distinguished_tree_head,
+                )
+                .await;
+        }
+
         let raw_request = RawChatSearchRequest::new(
             aci,
             aci_identity_key,
@@ -324,6 +352,10 @@ impl<T: WsConnection> LowLevelChatApi for Unauth<T> {
         &self,
         last_distinguished: Option<&LastTreeHead>,
     ) -> Result<Vec<u8>, RequestError<Error>> {
+        if let Some(grpc) = self.kt_over_grpc() {
+            return grpc.distinguished(last_distinguished).await;
+        }
+
         let distinguished_size =
             last_distinguished.map(|last_tree_head| last_tree_head.0.tree_size);
 
@@ -341,6 +373,18 @@ impl<T: WsConnection> LowLevelChatApi for Unauth<T> {
         account_data: &AccountData,
         last_distinguished_tree_head: &LastTreeHead,
     ) -> Result<Vec<u8>, RequestError<Error>> {
+        if let Some(grpc) = self.kt_over_grpc() {
+            return grpc
+                .monitor(
+                    aci,
+                    e164,
+                    username_hash,
+                    account_data,
+                    last_distinguished_tree_head,
+                )
+                .await;
+        }
+
         let raw_request = RawChatMonitorRequest::new(
             aci,
             e164.cloned(),
@@ -354,31 +398,51 @@ impl<T: WsConnection> LowLevelChatApi for Unauth<T> {
 }
 
 #[cfg(test)]
+mod grpc_dispatch_test {
+    use futures_util::FutureExt as _;
+    use prost::Message as _;
+
+    use super::test_support::test_distinguished_tree;
+    use super::*;
+
+    // The opposite of the dispatch tests in [`crate::grpc::keytrans`].
+    #[test]
+    fn distinguished_dispatches_to_ws() {
+        let payload = libsignal_keytrans::ChatDistinguishedResponse {
+            tree_head: None,
+            distinguished: None,
+        }
+        .encode_to_vec();
+        let body = serde_json::json!({
+            "serializedResponse": BASE64_STANDARD_NO_PAD.encode(&payload),
+        });
+
+        let chat = Unauth(crate::ws::testutil::ProduceResponse(chat::Response {
+            status: http::StatusCode::OK,
+            message: None,
+            headers: common_headers(),
+            body: Some(serde_json::to_vec(&body).expect("can serialize").into()),
+        }));
+
+        let result = chat
+            .distinguished(Some(&test_distinguished_tree()))
+            .now_or_never()
+            .expect("sync")
+            .expect("success");
+
+        assert_eq!(result, payload);
+    }
+}
+
+#[cfg(test)]
 mod test_support {
     use std::time::SystemTime;
 
-    use libsignal_keytrans::{ChatSearchResponse, StoredAccountData};
-    use libsignal_net::chat::ChatConnection;
-    use libsignal_net::env;
-    use libsignal_net::infra::EnableDomainFronting;
-    use libsignal_net::infra::route::DirectOrProxyMode;
+    use libsignal_keytrans::ChatSearchResponse;
     use prost::Message as _;
 
     use super::*;
     pub use crate::api::keytrans::test_support::*;
-
-    pub(super) async fn make_chat() -> Unauth<ChatConnection> {
-        use libsignal_net::chat::test_support::simple_chat_connection;
-        let chat = simple_chat_connection(
-            &env::STAGING,
-            EnableDomainFronting::OneDomainPerProxy,
-            DirectOrProxyMode::DirectOnly,
-            |_| true,
-        )
-        .await
-        .expect("can connect to chat");
-        Unauth(chat)
-    }
 
     #[allow(dead_code)]
     // This function automates the collection of the test data.
@@ -416,19 +480,19 @@ mod test_support {
 
         let distinguished_tree_size = result.tree_head.tree_size;
         println!("Distinguished tree");
-        println!("Size: {}", &result.tree_head.tree_size);
+        println!("Size: {}", result.tree_head.tree_size);
         println!(
             "const DISTINGUISHED_TREE_{}_HEAD: &[u8] = &hex!(\"{}\");",
             distinguished_tree_size,
-            &hex::encode(result.tree_head.encode_to_vec())
+            hex::encode(result.tree_head.encode_to_vec())
         );
         println!(
             "const DISTINGUISHED_TREE_{}_ROOT: &[u8] = &hex!(\"{}\");",
             distinguished_tree_size,
-            &hex::encode(result.tree_root)
+            hex::encode(result.tree_root)
         );
 
-        let distinguished_tree = (result.tree_head, result.tree_root);
+        let distinguished_tree = LastTreeHead(result.tree_head, result.tree_root);
 
         prompt("Now advance the tree (and press ENTER)");
 
@@ -445,10 +509,10 @@ mod test_support {
 
         let account_data = kt
             .search(
-                (&aci).into(),
+                &aci,
                 &aci_identity_key,
-                Some(e164.clone().into()),
-                Some(username_hash.clone().into()),
+                Some(e164.clone()),
+                Some(username_hash.clone()),
                 None,
                 &distinguished_tree,
             )
@@ -463,20 +527,31 @@ mod test_support {
             "The tree did not advance!"
         );
 
-        println!("Stored account data:");
-        println!(
-            "const STORED_ACCOUNT_DATA_{}: &[u8] = &hex!(\"{}\");",
-            last_tree_size,
-            &hex::encode(StoredAccountData::from(account_data.clone()).encode_to_vec())
-        );
+        {
+            let stored_account_data = account_data
+                .clone()
+                .into_stored(
+                    aci.as_search_key(),
+                    Some(test_account::PHONE_NUMBER.as_search_key()),
+                    Some(username_hash.as_search_key()),
+                    SystemTime::now(),
+                )
+                .encode_to_vec();
+            println!("Stored account data:");
+            println!(
+                "const STORED_ACCOUNT_DATA_{}: &[u8] = &hex!(\"{}\");",
+                last_tree_size,
+                hex::encode(stored_account_data)
+            );
+        }
 
         prompt("Now advance the tree. Yes, again! (and press ENTER)");
 
         let raw_request = RawChatSearchRequest::new(
-            (&aci).into(),
+            &aci,
             &aci_identity_key,
-            Some((&e164).into()),
-            Some((&username_hash).into()),
+            Some(&e164),
+            Some(&username_hash),
             Some(account_data.last_tree_head.0.tree_size),
             distinguished_tree.0.tree_size,
         );
@@ -488,7 +563,7 @@ mod test_support {
         {
             let search_response = ChatSearchResponse::decode(response_bytes.as_ref())
                 .map_err(|_| Error::InvalidResponse("bad protobuf".to_string()))
-                .and_then(|r| TypedSearchResponse::from_untyped(true, true, r))
+                .and_then(TypedSearchResponse::from_untyped)
                 .expect("valid search response");
 
             let tree_size = search_response.full_tree_head.tree_head.unwrap().tree_size;
@@ -503,248 +578,5 @@ mod test_support {
         const PATH: &str = "/tmp/chat_search_response.dat";
         println!("Response written to '{PATH}'");
         std::fs::write(PATH, &response_bytes).unwrap()
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::cmp::Ordering;
-
-    use assert_matches::assert_matches;
-    use libsignal_keytrans::LocalStateUpdate;
-    use libsignal_protocol::IdentityKeyPair;
-    use rand::TryRngCore;
-    use rand::rngs::OsRng;
-    use test_case::test_case;
-
-    use super::test_support::{
-        NETWORK_RETRY_COUNT, make_chat, make_kt, retry_n, should_retry, test_account,
-        test_account_data, test_distinguished_tree,
-    };
-    use super::*;
-
-    fn kt_integration_enabled() -> bool {
-        let run_nonhermetic = std::env::var_os("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS").is_some();
-        let ignore_tests = std::env::var_os("LIBSIGNAL_TESTING_IGNORE_KT_TESTS").is_some();
-        run_nonhermetic && !ignore_tests
-    }
-
-    #[tokio::test]
-    #[test_case(false, false; "ACI")]
-    #[test_case(true, false; "ACI + E164")]
-    #[test_case(false, true; "ACI + Username Hash")]
-    #[test_case(true, true; "ACI + E164 + Username Hash")]
-    async fn search_permutations_integration_test(use_e164: bool, use_username_hash: bool) {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-        retry_n(
-            NETWORK_RETRY_COUNT,
-            || async {
-                let chat = make_chat().await;
-                let kt = make_kt(&chat);
-
-                let aci = test_account::aci();
-                let aci_identity_key = test_account::aci_identity_key();
-                let e164 = (
-                    test_account::PHONE_NUMBER,
-                    test_account::UNIDENTIFIED_ACCESS_KEY.to_vec(),
-                );
-                let username_hash = test_account::username_hash();
-
-                let known_account_data = test_account_data();
-
-                kt.search(
-                    (&aci).into(),
-                    &aci_identity_key,
-                    use_e164.then_some(e164.into()),
-                    use_username_hash.then_some(username_hash.into()),
-                    Some(known_account_data),
-                    &test_distinguished_tree(),
-                )
-                .await
-            },
-            should_retry,
-        )
-        .await
-        .expect("can search");
-    }
-
-    #[tokio::test]
-    async fn search_with_version_integration_test() {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-        retry_n(
-            NETWORK_RETRY_COUNT,
-            || async {
-                let chat = make_chat().await;
-                let kt = make_kt(&chat);
-
-                let known_account_data = test_account_data();
-                let aci_version = known_account_data.aci.greatest_version();
-
-                kt.search(
-                    Versioned::new(&test_account::aci(), aci_version),
-                    // (&test_account::aci()).into(),
-                    &test_account::aci_identity_key(),
-                    Some(test_account::e164_pair().into()),
-                    Some(test_account::username_hash().into()),
-                    None,
-                    &test_distinguished_tree(),
-                )
-                .await
-            },
-            should_retry,
-        )
-        .await
-        .expect("can search with version");
-    }
-
-    #[tokio::test]
-    #[test_case(false; "unknown_distinguished")]
-    #[test_case(true; "known_distinguished")]
-    async fn distinguished_integration_test(have_last_distinguished: bool) {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-
-        let result = retry_n(
-            NETWORK_RETRY_COUNT,
-            || async {
-                let chat = make_chat().await;
-                let kt = make_kt(&chat);
-
-                kt.distinguished(have_last_distinguished.then_some(test_distinguished_tree()))
-                    .await
-            },
-            should_retry,
-        )
-        .await;
-
-        assert_matches!(result, Ok( LocalStateUpdate {tree_head, ..}) => assert_ne!(tree_head.tree_size, 0));
-    }
-
-    #[tokio::test]
-    #[test_case(false, false; "ACI")]
-    #[test_case(true, false; "ACI + E164")]
-    #[test_case(false, true; "ACI + Username Hash")]
-    #[test_case(true, true; "ACI + E164 + Username Hash")]
-    async fn monitor_permutations_integration_test(use_e164: bool, use_username_hash: bool) {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-
-        let aci = test_account::aci();
-        let e164 = test_account::PHONE_NUMBER;
-        let username_hash = test_account::username_hash();
-
-        let account_data = {
-            let mut data = test_account_data();
-            if !use_e164 {
-                data.e164 = None;
-            }
-            if !use_username_hash {
-                data.username_hash = None;
-            }
-            data
-        };
-
-        let updated_account_data = retry_n(
-            NETWORK_RETRY_COUNT,
-            || async {
-                let chat = make_chat().await;
-                let kt = make_kt(&chat);
-
-                kt.monitor(
-                    &aci,
-                    use_e164.then_some(e164),
-                    use_username_hash.then_some(username_hash.clone()),
-                    account_data.clone(),
-                    &test_distinguished_tree(),
-                )
-                .await
-            },
-            should_retry,
-        )
-        .await
-        .expect("can monitor");
-        match Ord::cmp(
-            &updated_account_data.last_tree_head.0.tree_size,
-            &account_data.last_tree_head.0.tree_size,
-        ) {
-            Ordering::Less => panic!("The tree is shrinking"),
-            Ordering::Equal => assert_eq!(&updated_account_data, &account_data),
-            Ordering::Greater => {
-                // verify that the initial position of the ACI in the tree has not changed, at least
-                assert_eq!(&updated_account_data.aci.pos, &account_data.aci.pos)
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn search_with_wrong_identity_key() {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-
-        let chat = make_chat().await;
-        let kt = make_kt(&chat);
-
-        let wrong_identity_key = {
-            let mut rng = OsRng.unwrap_err();
-            let key_pair = IdentityKeyPair::generate(&mut rng);
-            *key_pair.public_key()
-        };
-
-        let result = kt
-            .search(
-                (&test_account::aci()).into(),
-                &wrong_identity_key,
-                None,
-                None,
-                None,
-                &test_distinguished_tree(),
-            )
-            .await;
-        assert_matches!(
-            result,
-            Err(RequestError::Unexpected { log_safe: msg }) if msg == "unexpected response status 403 Forbidden"
-        );
-    }
-
-    #[tokio::test]
-    async fn search_for_account_that_isnt() {
-        if !kt_integration_enabled() {
-            println!("SKIPPED: running integration tests is not enabled");
-            return;
-        }
-
-        let chat = make_chat().await;
-        let kt = make_kt(&chat);
-
-        let aci = Aci::from(uuid::uuid!("00000000-0000-0000-0000-000000000000"));
-
-        let wrong_identity_key = test_account::aci_identity_key();
-
-        let result = kt
-            .search(
-                (&aci).into(),
-                &wrong_identity_key,
-                None,
-                None,
-                None,
-                &test_distinguished_tree(),
-            )
-            .await;
-        assert_matches!(
-            result,
-            Err(RequestError::Unexpected { log_safe: msg }) if msg == "unexpected response status 403 Forbidden"
-        );
     }
 }

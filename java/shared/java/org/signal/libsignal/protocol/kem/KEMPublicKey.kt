@@ -19,6 +19,8 @@ public class KEMPublicKey :
   public constructor(serialized: ByteArray, offset: Int) :
     this(serialized, offset, length = serialized.size - offset)
 
+  // The Rust side checks that offset and length are in bounds, and throws IllegalArgumentException
+  // if they aren't.
   @Throws(InvalidKeyException::class)
   public constructor(serialized: ByteArray, offset: Int, length: Int) :
     super(Native.KyberPublicKey_DeserializeWithOffsetLength(serialized, offset, length))
@@ -36,14 +38,21 @@ public class KEMPublicKey :
 
   public override fun equals(other: Any?): Boolean =
     when (other) {
-      null -> false
-      is KEMPublicKey ->
+      null -> {
+        false
+      }
+
+      is KEMPublicKey -> {
         guardedMap { thisNativeHandle ->
           other.guardedMap { otherNativeHandle ->
             Native.KyberPublicKey_Equals(thisNativeHandle, otherNativeHandle)
           }
         }
-      else -> false
+      }
+
+      else -> {
+        false
+      }
     }
 
   public override fun hashCode(): Int = Arrays.hashCode(this.serialize())

@@ -58,7 +58,12 @@ public enum SignalError: Error {
     case networkProtocolError(String)
     case cdsiInvalidToken(String)
     case rateLimitedError(retryAfter: TimeInterval, message: String)
-    case rateLimitChallengeError(token: String, options: Set<ChallengeOption>, message: String)
+    case rateLimitChallengeError(
+        token: String,
+        options: Set<ChallengeOption>,
+        retryAfter: TimeInterval?,
+        message: String
+    )
     case svrDataMissing(String)
     case svrRestoreFailed(triesRemaining: UInt32, message: String)
     case svrRotationMachineTooManySteps(String)
@@ -73,8 +78,37 @@ public enum SignalError: Error {
     case keyTransparencyVerificationFailed(String)
     case requestUnauthorized(String)
     case mismatchedDevices(entries: [MismatchedDeviceEntry], message: String)
+    case serviceIdNotFound(String)
+    case deviceIdNotFound(String)
+    case uploadTooLarge(String)
+    case usernameNotAvailable(String)
+    case usernameNotSet(String)
+    case usernameReservationNotFound(String)
+    case invalidReceipt(String)
+    case missingBackupId(String)
+    case receiptCredentialErrorPaymentStillProcessing(String)
+    case receiptCredentialErrorPaymentRequired(chargeFailure: ChargeFailure?, message: String)
+    case receiptCredentialErrorPaymentNotFound(String)
+    case receiptCredentialErrorReceiptAlreadyIssued(String)
+    case tooManyTotpKeys(String)
+    case tooManyMfaKeys(String)
+    case mfaNotVerified(String)
+    case mfaKeyNotFound(String)
+    case webAuthnRegistrationUnsuccessful(String)
+    case profileNotFound(String)
+    case receiptAlreadyRedeemed(String)
+    case invalidAvatarUploadCredentialPresentation(String)
+    case accountMissingZkCredentialKey(String)
+    case setProfileInvalidProfile(profileValidationError: ProfileValidationError, message: String)
+    case setProfileExpectedDataWriteConflict(String)
+    case setProfileExpectedVersionWriteConflict(currentProfileVersion: ProfileKeyVersion?, message: String)
+    case setProfilePaymentsForbiddenInRegion(String)
+    case profileCantBeDecoded(String)
 
     case unknown(UInt32, String)
+
+    @available(*, unavailable, renamed: "mfaNotVerified(_:)")
+    public static func oneTimePasswordNotVerified() {}
 }
 
 internal typealias SignalFfiErrorRef = OpaquePointer
@@ -229,9 +263,11 @@ internal func checkError(_ error: SignalFfiErrorRef?) throws {
         }
         throw SignalError.rateLimitedError(retryAfter: TimeInterval(retryAfterSeconds), message: errStr)
     case SignalErrorCodeRateLimitChallenge:
-        let pair = try invokeFnReturningValueByPointer(.init()) {
+        let outer_pair = try invokeFnReturningValueByPointer(.init()) {
             signal_error_get_rate_limit_challenge($0, error)
         }
+        let pair = outer_pair.first
+        let retryAfterRaw = outer_pair.second
         defer {
             signal_free_string(pair.first)
             signal_free_buffer(pair.second.base, pair.second.length)
@@ -241,7 +277,8 @@ internal func checkError(_ error: SignalFfiErrorRef?) throws {
         throw SignalError.rateLimitChallengeError(
             token: token,
             options: Set(try options.lazy.map { try ChallengeOption(fromNative: $0) }),
-            message: errStr
+            retryAfter: (retryAfterRaw < 0) ? nil : TimeInterval(retryAfterRaw),
+            message: errStr,
         )
     case SignalErrorCodeSvrDataMissing:
         throw SignalError.svrDataMissing(errStr)
@@ -300,17 +337,28 @@ internal func checkError(_ error: SignalFfiErrorRef?) throws {
         throw RegistrationError.deviceTransferPossible(errStr)
     case SignalErrorCodeRegistrationRecoveryVerificationFailed:
         throw RegistrationError.recoveryVerificationFailed(errStr)
+    case SignalErrorCodeRegisterAccountRequestRejected:
+        throw RegistrationError.registerAccountRequestRejected(errStr)
+    case SignalErrorCodeRegistrationInvalidSession:
+        throw RegistrationError.invalidSession(errStr)
+    case SignalErrorCodeRegistrationInvalidReceipt:
+        throw RegistrationError.invalidReceipt(errStr)
+    case SignalErrorCodeRegistrationRecoveryPasswordRequired:
+        throw RegistrationError.recoveryPasswordRequired(errStr)
+    case SignalErrorCodeRegistrationOneTimePasswordRequired:
+        throw RegistrationError.oneTimePasswordRequired(errStr)
     case SignalErrorCodeRegistrationLock:
         var timeRemaining: UInt64 = 0
-        var svr2Password = ""
-        let svr2Username = try invokeFnReturningString { svr2Username in
-            var bridgedPassword: UnsafePointer<CChar>? = nil
-            let err = signal_error_get_registration_lock(&timeRemaining, svr2Username, &bridgedPassword, error)
-            if err == nil {
-                svr2Password = String(cString: bridgedPassword!)
-                signal_free_string(bridgedPassword)
-            }
-            return err
+        var credentials = SignalPairOfCStringPtrCStringPtr()
+        try checkError(signal_error_get_registration_lock(&timeRemaining, &credentials, error))
+        // Despite the type, username and password are either both present or both absent
+        let svr2Username = credentials.first.map { username in
+            defer { signal_free_string(username) }
+            return String(cString: username)
+        }
+        let svr2Password = credentials.second.map { password in
+            defer { signal_free_string(password) }
+            return String(cString: password)
         }
 
         throw RegistrationError.registrationLock(
@@ -332,6 +380,71 @@ internal func checkError(_ error: SignalFfiErrorRef?) throws {
             entries: UnsafeBufferPointer(start: entries.base, count: entries.length).map { MismatchedDeviceEntry($0) },
             message: errStr
         )
+    case SignalErrorCodeServiceIdNotFound:
+        throw SignalError.serviceIdNotFound(errStr)
+    case SignalErrorCodeDeviceIdNotFound:
+        throw SignalError.deviceIdNotFound(errStr)
+    case SignalErrorCodeUploadTooLarge:
+        throw SignalError.uploadTooLarge(errStr)
+    case SignalErrorCodeUsernameNotAvailable:
+        throw SignalError.usernameNotAvailable(errStr)
+    case SignalErrorCodeUsernameNotSet:
+        throw SignalError.usernameNotSet(errStr)
+    case SignalErrorCodeUsernameReservationNotFound:
+        throw SignalError.usernameReservationNotFound(errStr)
+    case SignalErrorCodeInvalidReceipt:
+        throw SignalError.invalidReceipt(errStr)
+    case SignalErrorCodeMissingBackupId:
+        throw SignalError.missingBackupId(errStr)
+    case SignalErrorCodeReceiptCredentialErrorPaymentStillProcessing:
+        throw SignalError.receiptCredentialErrorPaymentStillProcessing(errStr)
+    case SignalErrorCodeReceiptCredentialErrorPaymentRequired:
+        let chargeFailure = try NativeNice.Error_GetChargeFailure(err: error)
+        throw SignalError.receiptCredentialErrorPaymentRequired(
+            chargeFailure: chargeFailure,
+            message: errStr
+        )
+    case SignalErrorCodeReceiptCredentialErrorPaymentNotFound:
+        throw SignalError.receiptCredentialErrorPaymentNotFound(errStr)
+    case SignalErrorCodeReceiptCredentialErrorReceiptAlreadyIssued:
+        throw SignalError.receiptCredentialErrorReceiptAlreadyIssued(errStr)
+    case SignalErrorCodeTooManyTotpKeys:
+        throw SignalError.tooManyTotpKeys(errStr)
+    case SignalErrorCodeTooManyMfaKeys:
+        throw SignalError.tooManyMfaKeys(errStr)
+    case SignalErrorCodeMfaNotVerified:
+        throw SignalError.mfaNotVerified(errStr)
+    case SignalErrorCodeMfaKeyNotFound:
+        throw SignalError.mfaKeyNotFound(errStr)
+    case SignalErrorCodeWebAuthnRegistrationUnsuccessful:
+        throw SignalError.webAuthnRegistrationUnsuccessful(errStr)
+    case SignalErrorCodeProfileNotFound:
+        throw SignalError.profileNotFound(errStr)
+    case SignalErrorCodeReceiptAlreadyRedeemed:
+        throw SignalError.receiptAlreadyRedeemed(errStr)
+    case SignalErrorCodeInvalidAvatarUploadCredentialPresentation:
+        throw SignalError.invalidAvatarUploadCredentialPresentation(errStr)
+    case SignalErrorCodeAccountMissingZkCredentialKey:
+        throw SignalError.accountMissingZkCredentialKey(errStr)
+    case SignalErrorCodeSetProfileInvalidProfile:
+        let e = try NativeNice.Error_GetProfileValidationError(err: error)
+        let eConverted: ProfileValidationError
+        switch e {
+        case .fieldTooLong(let field, let len, let maxLen):
+            eConverted = .fieldTooLong(field: field, len: Int(len), maxLen: Int(maxLen))
+        case .avatarUrlInvalid:
+            eConverted = .avatarUrlInvalid
+        }
+        throw SignalError.setProfileInvalidProfile(profileValidationError: eConverted, message: errStr)
+    case SignalErrorCodeSetProfileExpectedDataWriteConflict:
+        throw SignalError.setProfileExpectedDataWriteConflict(errStr)
+    case SignalErrorCodeSetProfileExpectedVersionWriteConflict:
+        let v = try NativeNice.Error_GetCurrentProfileVersion(err: error)
+        throw SignalError.setProfileExpectedVersionWriteConflict(currentProfileVersion: v, message: errStr)
+    case SignalErrorCodeSetProfilePaymentsForbiddenInRegion:
+        throw SignalError.setProfilePaymentsForbiddenInRegion(errStr)
+    case SignalErrorCodeProfileCantBeDecoded:
+        throw SignalError.profileCantBeDecoded(errStr)
     default:
         throw SignalError.unknown(errType, errStr)
     }

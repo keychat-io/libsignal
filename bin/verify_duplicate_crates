@@ -11,20 +11,35 @@
 # You can use the `cargo tree` command below to see where they come from,
 # and then document them here.
 #
+# block-buffer, digest: tungstenite's sha1 is unlikely to be updated, also waiting on argon2/blake2
+# cpufeatures: tungstenite's sha1 is unlikely to be updated
+# crypto-common: tungstenite's sha1 is unlikely to be updated, also waiting on argon2/blake2
+# getrandom, rand_core, rand: unfortunately ecosystem updates are slow
+# sha1: tungstenite's sha1 is unlikely to be updated
 # thiserror: minimal and highly inlinable, most of the code is synthesized at the use site
-# rand_core, getrandom: waiting to update all the RustCrypto crates together
-# libcrux-sha3: v0.0.4 is referenced by hpke-rs, but only needed if you use X-Wing KEM
 EXPECTED="
-getrandom v0.2.16
+block-buffer v0.10.4
+block-buffer v0.12.1
+cpufeatures v0.2.17
+cpufeatures v0.3.0
+crypto-common v0.1.7
+crypto-common v0.2.2
+digest v0.10.7
+digest v0.11.3
+getrandom v0.2.17
 getrandom v0.3.4
-libcrux-platform v0.0.2
-libcrux-platform v0.0.3
-libcrux-sha3 v0.0.4
-libcrux-sha3 v0.0.5
+getrandom v0.4.3
+hax-lib v0.3.7
+hax-lib v0.5.0
+rand v0.9.4
+rand v0.10.2
 rand_core v0.6.4
-rand_core v0.9.3
+rand_core v0.9.5
+rand_core v0.10.1
+sha1 v0.10.6
+sha1 v0.11.0
 thiserror v1.0.69
-thiserror v2.0.17"
+thiserror v2.0.18"
 
 check_cargo_tree() {
     # Only check the mobile targets, where we care most about code size.
@@ -38,7 +53,16 @@ check_cargo_tree() {
         "$@"
 }
 
-if [[ "$(check_cargo_tree --depth 0 | sort -u -V)" != "${EXPECTED}" ]]; then
+ACTUAL="$(check_cargo_tree --depth 0 | sort -u -V)"
+if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+    cat <<EOF
+----- EXPECTED -----
+${EXPECTED}
+
+------ ACTUAL ------
+${ACTUAL}
+
+EOF
     check_cargo_tree
     exit 1
 fi

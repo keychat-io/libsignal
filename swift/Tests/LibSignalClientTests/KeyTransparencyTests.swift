@@ -17,15 +17,23 @@ class TestStore: KeyTransparency.Store {
         return self.distinguishedTreeHeads.last
     }
 
+    func getAccountData(for aci: Aci) async -> Data? {
+        self.getAccountData(for: aci, context: NullContext())
+    }
+
+    func setAccountData(_ data: Data, for aci: Aci) async {
+        self.setAccountData(data, for: aci, context: NullContext())
+    }
+
     func setLastDistinguishedTreeHead(to data: Data) async {
         self.distinguishedTreeHeads.append(data)
     }
 
-    func getAccountData(for aci: Aci) async -> Data? {
+    func getAccountData(for aci: Aci, context: StoreContext) -> Data? {
         return self.accountData[aci]?.last
     }
 
-    func setAccountData(_ data: Data, for aci: Aci) async {
+    func setAccountData(_ data: Data, for aci: Aci, context: StoreContext) {
         self.accountData[aci, default: []].append(data)
     }
 }
@@ -81,17 +89,7 @@ final class KeyTransparencyTests: TestCaseBase {
         func connectionWasInterrupted(_: UnauthenticatedChatConnection, error: Error?) {}
     }
 
-    func testUnknownDistinguished() async throws {
-        try self.nonHermeticTest()
-
-        let net = Net(env: .staging, userAgent: userAgent, buildVariant: .production)
-        let chat = try await net.connectUnauthenticatedChat()
-        chat.start(listener: NoOpListener())
-
-        XCTAssertNoThrow { try await chat.keyTransparencyClient.getDistinguished() }
-    }
-
-    func testSearch() async throws {
+    func testCheck() async throws {
         try self.nonHermeticTest()
 
         let net = Net(env: .staging, userAgent: userAgent, buildVariant: .production)
@@ -99,41 +97,58 @@ final class KeyTransparencyTests: TestCaseBase {
         chat.start(listener: NoOpListener())
         let store = TestStore()
 
-        let before = await store.getAccountData(for: self.testAccount.aci)
-        XCTAssertNil(before)
-        try await chat.keyTransparencyClient.search(
-            account: self.testAccount.aciInfo,
-            e164: self.testAccount.e164Info,
-            store: store
-        )
-        let after = await store.getAccountData(for: self.testAccount.aci)
-        XCTAssertNotNil(after)
-    }
-
-    func testMonitor() async throws {
-        try self.nonHermeticTest()
-
-        let net = Net(env: .staging, userAgent: userAgent, buildVariant: .production)
-        let chat = try await net.connectUnauthenticatedChat()
-        chat.start(listener: NoOpListener())
-        let store = TestStore()
-
-        // Initial search is required prior to monitor to populate
-        // the account data in the store
-        try await chat.keyTransparencyClient.search(
+        // First check will perform the initial search is required prior to
+        // monitor to populate the account data in the store
+        try await chat.keyTransparencyClient.check(
+            for: .contact,
             account: self.testAccount.aciInfo,
             e164: self.testAccount.e164Info,
             store: store
         )
         XCTAssertEqual(1, store.accountData[self.testAccount.aci]!.count)
-        try await chat.keyTransparencyClient.monitor(
-            for: .self,
+        XCTAssertEqual(1, store.distinguishedTreeHeads.count)
+
+        try await chat.keyTransparencyClient.check(
+            for: .contact,
             account: self.testAccount.aciInfo,
             e164: self.testAccount.e164Info,
             store: store
         )
-        // Successful monitor request should update account data in store
+        // Second check will send a monitor request, and should update account
+        // data in store, but the distinguished tree should have been reused
+        // and not updated
         XCTAssertEqual(2, store.accountData[self.testAccount.aci]!.count)
+        XCTAssertEqual(1, store.distinguishedTreeHeads.count)
+    }
+
+    func testResetFieldThrowsOnCorruptData() async throws {
+        let store = TestStore()
+        let context = NullContext()
+        store.setAccountData(Data([1, 2, 3]), for: self.testAccount.aci, context: context)
+        do {
+            try KeyTransparency.resetField(
+                .e164,
+                for: self.testAccount.aci,
+                store: store,
+                context: context
+            )
+            XCTFail("should have failed")
+        } catch SignalError.invalidArgument(_) {
+        } catch {
+            XCTFail("unexpected exception thrown: \(error)")
+        }
+    }
+
+    func testResetFieldIsNoopWhenDataIsMissing() async throws {
+        let store = TestStore()
+        let context = NullContext()
+        try KeyTransparency.resetField(
+            .e164,
+            for: self.testAccount.aci,
+            store: store,
+            context: context
+        )
+        XCTAssertNil(store.accountData[self.testAccount.aci])
     }
 
     // These testing endpoints aren't generated in device builds, to save on code size.
@@ -168,15 +183,42 @@ final class KeyTransparencyTests: TestCaseBase {
         }
     }
 
+    func testResetFieldUpdatesStoreOnSuccess() async throws {
+        let store = TestStore()
+        let context = NullContext()
+        let storedAccountData = failOnError {
+            try invokeFnReturningData {
+                signal_testing_key_trans_stored_account_data($0)
+            }
+        }
+        store.setAccountData(storedAccountData, for: self.testAccount.aci, context: context)
+        XCTAssertEqual(1, store.accountData[self.testAccount.aci]!.count)
+        try KeyTransparency.resetField(
+            .e164,
+            for: self.testAccount.aci,
+            store: store,
+            context: context
+        )
+        XCTAssertEqual(2, store.accountData[self.testAccount.aci]!.count)
+    }
+
     func customNetworkErrorTestImpl(status: UInt16, headers: [String: String] = [:]) async throws {
         let tokio = TokioAsyncContext()
         let (chat, remote) = UnauthenticatedChatConnection.fakeConnect(
             tokioAsyncContext: tokio,
-            listener: NoOpListener()
+            listener: NoOpListener(),
+            // Use WS implementation
+            grpcOverrides: ["KeyTransparencyQueryServiceSearchV2"]
         )
         defer { withExtendedLifetime(chat) {} }
 
-        async let future = chat.keyTransparencyClient.getDistinguished()
+        let store = TestStore()
+        let aciInfo = self.testAccount.aciInfo
+        async let future: () = chat.keyTransparencyClient.check(
+            for: .contact,
+            account: aciInfo,
+            store: store
+        )
 
         let (_, id) = try await remote.getNextIncomingRequest()
 
@@ -209,7 +251,7 @@ final class KeyTransparencyTests: TestCaseBase {
         do {
             try await customNetworkErrorTestImpl(status: 500)
             XCTFail("should have failed")
-        } catch SignalError.networkProtocolError(_) {
+        } catch SignalError.ioError(_) {
         } catch {
             XCTFail("Unexpected exception thrown: \(error)")
         }

@@ -43,14 +43,14 @@ public class SessionRecord: ClonableHandleOwner<SignalMutPointerSessionRecord> {
         hasCurrentState(now: Date())
     }
 
-    public func hasCurrentState(now: Date) -> Bool {
+    public func hasCurrentState(now: Date = Date()) -> Bool {
         return self.withNativeHandle { nativeHandle in
             failOnError {
                 try invokeFnReturningBool {
                     signal_session_record_has_usable_sender_chain(
                         $0,
                         nativeHandle.const(),
-                        UInt64(now.timeIntervalSince1970 * 1000)
+                        UInt64(now.timeIntervalSince1970 * 1000),
                     )
                 }
             }
@@ -63,6 +63,7 @@ public class SessionRecord: ClonableHandleOwner<SignalMutPointerSessionRecord> {
         }
     }
 
+    /// - Throws: ``SignalError/sessionNotFound(_:)`` if there is no current session state.
     public func remoteRegistrationId() throws -> UInt32 {
         return try self.withNativeHandle { nativeHandle in
             try invokeFnReturningInteger {

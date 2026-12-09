@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
+import type { Bytes } from '@signalapp/types';
 import { randomBytes } from 'node:crypto';
+
 import { RANDOM_LENGTH } from '../internal/Constants.js';
 import * as Native from '../../Native.js';
 
@@ -62,13 +64,13 @@ export default class ClientZkGroupCipher {
     );
   }
 
-  encryptBlob(plaintext: Uint8Array): Uint8Array {
+  encryptBlob(plaintext: Bytes): Bytes {
     const random = randomBytes(RANDOM_LENGTH);
 
     return this.encryptBlobWithRandom(random, plaintext);
   }
 
-  encryptBlobWithRandom(random: Uint8Array, plaintext: Uint8Array): Uint8Array {
+  encryptBlobWithRandom(random: Bytes, plaintext: Bytes): Bytes {
     return Native.GroupSecretParams_EncryptBlobWithPaddingDeterministic(
       this.groupSecretParams.getContents(),
       random,
@@ -77,7 +79,7 @@ export default class ClientZkGroupCipher {
     );
   }
 
-  decryptBlob(blobCiphertext: Uint8Array): Uint8Array {
+  decryptBlob(blobCiphertext: Bytes): Bytes {
     return Native.GroupSecretParams_DecryptBlobWithPadding(
       this.groupSecretParams.getContents(),
       blobCiphertext

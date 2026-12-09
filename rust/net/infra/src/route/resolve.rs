@@ -17,8 +17,8 @@ use crate::dns::{DnsError, DnsResolver};
 use crate::host::Host;
 use crate::route::{
     ConnectionProxyRoute, DirectOrProxyRoute, HttpProxyRouteFragment, HttpsProxyRoute,
-    HttpsTlsRoute, ProxyTarget, SocksRoute, TcpRoute, TlsRoute, UdpRoute, UnresolvedHost,
-    UsePreconnect, WebSocketRoute,
+    HttpsTlsRoute, ProxyTarget, ReflectorProxyRoute, SocksRoute, TcpRoute, TlsRoute,
+    UnresolvedHost, UsePreconnect, WebSocketRoute,
 };
 
 /// A route with hostnames that can be resolved.
@@ -246,7 +246,10 @@ impl<A: ResolveHostnames> ResolveHostnames for ConnectionProxyRoute<A> {
             #[cfg(feature = "dev-util")]
             Self::Tcp { proxy } => Either::Left(Either::Right(proxy.hostnames())),
             Self::Socks(socks) => Either::Right(Either::Right(socks.hostnames())),
-            Self::Https(http) => Either::Right(Either::Left(http.hostnames())),
+            Self::Https(http) => Either::Right(Either::Left(Either::Left(http.hostnames()))),
+            Self::Reflector(reflector) => {
+                Either::Right(Either::Left(Either::Right(reflector.outer.hostnames())))
+            }
         }
     }
 
@@ -263,6 +266,18 @@ impl<A: ResolveHostnames> ResolveHostnames for ConnectionProxyRoute<A> {
                 ConnectionProxyRoute::Socks(socks.resolve(lookup))
             }
             ConnectionProxyRoute::Https(http) => ConnectionProxyRoute::Https(http.resolve(lookup)),
+            ConnectionProxyRoute::Reflector(reflector) => {
+                let ReflectorProxyRoute {
+                    outer,
+                    target_host,
+                    target_port,
+                } = *reflector;
+                ConnectionProxyRoute::Reflector(Box::new(ReflectorProxyRoute {
+                    outer: outer.resolve(lookup),
+                    target_host,
+                    target_port,
+                }))
+            }
         }
     }
 }
@@ -388,7 +403,6 @@ impl_resolved_route!(HttpsTlsRoute, inner);
 impl_resolved_route!(HttpsProxyRoute, inner);
 impl_resolved_route!(WebSocketRoute, inner);
 impl_resolved_route!(UsePreconnect, inner);
-impl_resolved_route!(UdpRoute, address);
 
 impl<D: ResolvedRoute, P: ResolvedRoute> ResolvedRoute for DirectOrProxyRoute<D, P> {
     fn immediate_target(&self) -> &IpAddr {
@@ -407,6 +421,7 @@ impl<A: ResolvedRoute> ResolvedRoute for ConnectionProxyRoute<A> {
             ConnectionProxyRoute::Tcp { proxy } => proxy.immediate_target(),
             ConnectionProxyRoute::Socks(proxy) => proxy.immediate_target(),
             ConnectionProxyRoute::Https(proxy) => proxy.immediate_target(),
+            ConnectionProxyRoute::Reflector(proxy) => proxy.outer.immediate_target(),
         }
     }
 }
@@ -500,7 +515,7 @@ mod test {
 
     use assert_matches::assert_matches;
     use const_str::ip_addr;
-    use futures_util::{FutureExt as _, StreamExt as _, pin_mut};
+    use futures_util::{StreamExt as _, pin_mut};
     use nonzero_ext::nonzero;
 
     use super::*;

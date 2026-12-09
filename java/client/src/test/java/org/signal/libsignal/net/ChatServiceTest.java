@@ -10,17 +10,18 @@ import static org.junit.Assert.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import kotlin.Pair;
+import kotlin.io.encoding.Base64;
 import org.junit.Test;
 import org.junit.function.ThrowingRunnable;
 import org.signal.libsignal.internal.Native;
 import org.signal.libsignal.internal.NativeTesting;
 import org.signal.libsignal.internal.TokioAsyncContext;
-import org.signal.libsignal.util.Base64;
 
 public class ChatServiceTest {
 
@@ -122,7 +123,12 @@ public class ChatServiceTest {
 
   @Test
   public void testInvalidProxyRejected() throws Exception {
-    final Network net = new Network(Network.Environment.PRODUCTION, USER_AGENT);
+    final Network net =
+        new Network(
+            Network.Environment.PRODUCTION,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
 
     final Consumer<ThrowingRunnable> check =
         (callback) -> {
@@ -157,14 +163,14 @@ public class ChatServiceTest {
     fakeRemote.guardedRun(
         chatHandle ->
             NativeTesting.TESTING_FakeChatRemoteEnd_SendRawServerRequest(
-                chatHandle, Base64.decode(requestBase64)));
+                chatHandle, Base64.Default.decode(requestBase64, 0, requestBase64.length())));
   }
 
   private void injectServerResponse(FakeChatRemote fakeRemote, String requestBase64) {
     fakeRemote.guardedRun(
         chatHandle ->
             NativeTesting.TESTING_FakeChatRemoteEnd_SendRawServerResponse(
-                chatHandle, Base64.decode(requestBase64)));
+                chatHandle, Base64.Default.decode(requestBase64, 0, requestBase64.length())));
   }
 
   private void injectConnectionInterrupted(FakeChatRemote fakeRemote) {
@@ -174,6 +180,7 @@ public class ChatServiceTest {
   @Test
   public void testConnectionListenerCallbacks() throws Throwable {
     class Listener implements ChatConnectionListener {
+      boolean receivedTimestamp;
       boolean receivedAlerts;
       boolean receivedMessage1;
       boolean receivedMessage2;
@@ -189,6 +196,7 @@ public class ChatServiceTest {
         try {
           switch ((int) serverDeliveryTimestamp) {
             case 1000:
+              assertTrue(receivedTimestamp);
               assertTrue(receivedAlerts);
               assertFalse(receivedMessage1);
               assertFalse(receivedMessage2);
@@ -196,6 +204,7 @@ public class ChatServiceTest {
               receivedMessage1 = true;
               break;
             case 2000:
+              assertTrue(receivedTimestamp);
               assertTrue(receivedAlerts);
               assertTrue(receivedMessage1);
               assertFalse(receivedMessage2);
@@ -214,6 +223,7 @@ public class ChatServiceTest {
 
       public void onQueueEmpty(ChatConnection chat) {
         try {
+          assertTrue(receivedTimestamp);
           assertTrue(receivedAlerts);
           assertTrue(receivedMessage1);
           assertTrue(receivedMessage2);
@@ -226,8 +236,26 @@ public class ChatServiceTest {
         }
       }
 
+      public void onServerTimestamp(ChatConnection chat, long timestamp) {
+        try {
+          assertFalse(receivedTimestamp);
+          assertFalse(receivedAlerts);
+          assertFalse(receivedMessage1);
+          assertFalse(receivedMessage2);
+          assertFalse(receivedQueueEmpty);
+          // This value is hardcoded in fake.rs.
+          assertEquals(500, timestamp);
+          receivedTimestamp = true;
+        } catch (Throwable error) {
+          if (anyError == null) {
+            anyError = error;
+          }
+        }
+      }
+
       public void onReceivedAlerts(ChatConnection chat, String[] alerts) {
         try {
+          assertTrue(receivedTimestamp);
           assertFalse(receivedAlerts);
           assertFalse(receivedMessage1);
           assertFalse(receivedMessage2);
@@ -244,6 +272,7 @@ public class ChatServiceTest {
       public void onConnectionInterrupted(
           ChatConnection chat, ChatServiceException disconnectReason) {
         try {
+          assertTrue(receivedTimestamp);
           assertTrue(receivedAlerts);
           assertTrue(receivedMessage1);
           assertTrue(receivedMessage2);
@@ -263,7 +292,7 @@ public class ChatServiceTest {
     final Listener listener = new Listener();
     final Pair<AuthenticatedChatConnection, FakeChatRemote> chatAndFakeRemote =
         AuthenticatedChatConnection.fakeConnect(
-            tokioAsyncContext, listener, new String[] {"UPPERcase", "lowercase"});
+            tokioAsyncContext, listener, new String[0], new String[] {"UPPERcase", "lowercase"});
     final AuthenticatedChatConnection chat = chatAndFakeRemote.getFirst();
     final FakeChatRemote fakeRemote = chatAndFakeRemote.getSecond();
 

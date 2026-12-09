@@ -8,6 +8,7 @@ use http::HeaderName;
 use libsignal_net::auth::Auth;
 use libsignal_net::cdsi::CdsiConnection;
 use libsignal_net::connect_state::{ConnectState, ConnectionResources, SUGGESTED_CONNECT_CONFIG};
+use libsignal_net::enclave::AnyEnclaveEndpoint as _;
 use libsignal_net::env::STAGING;
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net::infra::utils::no_network_change_events;
@@ -54,6 +55,7 @@ async fn can_connect_to_cdsi_staging() {
 
     CdsiConnection::connect_with(
         connection_resources,
+        cdsi_env.domain_config.connect.service,
         DirectOrProxyProvider::direct(
             cdsi_env.enclave_websocket_provider(EnableDomainFronting::No),
         ),

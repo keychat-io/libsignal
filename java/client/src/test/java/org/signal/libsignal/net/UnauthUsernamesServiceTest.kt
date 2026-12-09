@@ -5,22 +5,29 @@
 
 package org.signal.libsignal.net
 
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
+import org.signal.libsignal.internal.LookUpUsernameLinkOut
+import org.signal.libsignal.internal.NativeTestingNice
 import org.signal.libsignal.internal.TokioAsyncContext
+import org.signal.libsignal.net.assertNonSuccess
 import org.signal.libsignal.protocol.ServiceId.Aci
 import org.signal.libsignal.protocol.util.Hex
 import org.signal.libsignal.usernames.Username
+import org.signal.libsignal.usernames.UsernameHash
 import org.signal.libsignal.usernames.UsernameLinkInvalidEntropyDataLength
 import org.signal.libsignal.usernames.UsernameLinkInvalidLinkData
-import org.signal.libsignal.util.Base64
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlin.io.encoding.Base64
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 
 class UnauthUsernamesServiceTest {
   companion object {
+    val GRPC_OVERRIDES = arrayOf("AccountsAnonymousLookupUsernameHash", "AccountsAnonymousLookupUsernameLink")
     val EXPECTED_USERNAME = "moxie.01"
     val ENCRYPTED_USERNAME =
       "kj5ah-VbEgjpfJsNt-Wto2H626DRmJSVpYPy0yPOXA8kiSFkBCD8ysFlJ-Z3MhiAnt_R3Nm7ZY0W5fiRDLVbhaE2z-KO2xdf5NcVbkewCzhvveecS3hHskDp1aSfbvwTZNNGPmAuKWvJ1MPdHzsF0w"
@@ -37,18 +44,21 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
     val accountsService = UnauthUsernamesService(chat)
-    val testHash = byteArrayOf(1, 2, 3, 4)
+    val testHash = UsernameHash(ByteArray(UsernameHash.SIZE) { i -> i.toByte() })
     val responseFuture = accountsService.lookUpUsernameHash(testHash)
 
     // Get the incoming request from the fake remote
     val (request, requestId) = fakeRemote.getNextIncomingRequest().get()
 
     assertEquals("GET", request.method)
-    val expectedPath = "/v1/accounts/username_hash/" + Base64.encodeToStringUrl(testHash)
+    val expectedPath =
+      "/v1/accounts/username_hash/" +
+        Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL).encode(testHash.serialize())
     assertEquals(expectedPath, request.pathAndQuery)
 
     // Send successful response with UUID
@@ -81,18 +91,21 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
     val accountsService = UnauthUsernamesService(chat)
-    val testHash = byteArrayOf(1, 2, 3, 4)
+    val testHash = UsernameHash(ByteArray(UsernameHash.SIZE) { i -> i.toByte() })
     val responseFuture = accountsService.lookUpUsernameHash(testHash)
 
     // Get the incoming request from the fake remote
     val (request, requestId) = fakeRemote.getNextIncomingRequest().get()
 
     assertEquals("GET", request.method)
-    val expectedPath = "/v1/accounts/username_hash/" + Base64.encodeToStringUrl(testHash)
+    val expectedPath =
+      "/v1/accounts/username_hash/" +
+        Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL).encode(testHash.serialize())
     assertEquals(expectedPath, request.pathAndQuery)
 
     // Send fake 404 response (user not found)
@@ -117,11 +130,12 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
     val accountsService = UnauthUsernamesService(chat)
-    val testHash = byteArrayOf(1, 2, 3, 4)
+    val testHash = UsernameHash(ByteArray(UsernameHash.SIZE) { i -> i.toByte() })
     val responseFuture = accountsService.lookUpUsernameHash(testHash)
 
     // Get the incoming request from the fake remote
@@ -151,11 +165,12 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
     val accountsService = UnauthUsernamesService(chat)
-    val testHash = byteArrayOf(1, 2, 3, 4)
+    val testHash = UsernameHash(ByteArray(UsernameHash.SIZE) { i -> i.toByte() })
     val responseFuture = accountsService.lookUpUsernameHash(testHash)
 
     // Get the incoming request from the fake remote
@@ -185,6 +200,7 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
@@ -227,6 +243,7 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
@@ -261,6 +278,7 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
@@ -302,6 +320,7 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
@@ -336,6 +355,7 @@ class UnauthUsernamesServiceTest {
       UnauthenticatedChatConnection.fakeConnect(
         tokioAsyncContext,
         NoOpListener(),
+        GRPC_OVERRIDES,
         Network.Environment.STAGING,
       )
 
@@ -352,4 +372,50 @@ class UnauthUsernamesServiceTest {
     val failureResult = assertIs<RequestResult.NonSuccess<LookUpUsernameLinkFailure>>(result)
     assertIs<UsernameLinkInvalidEntropyDataLength>(failureResult.error)
   }
+}
+
+class UnauthUsernamesServiceGrpcTest {
+  @Test
+  fun testUsernameLinkLookup() =
+    runTest {
+      GrpcTestCase.runTests(
+        NativeTestingNice.TESTING_LookUpUsernameLinkTests(),
+        { tokio, listener ->
+          UnauthenticatedChatConnection.fakeConnect(
+            tokio,
+            listener,
+            Network.Environment.STAGING,
+          )
+        },
+        ::UnauthUsernamesService,
+        invoke = { chat, req ->
+          chat.lookUpUsernameLink(
+            uuid = req.uuid,
+            entropy = req.entropy,
+          )
+        },
+        check = { expected, actual ->
+          when (expected) {
+            is LookUpUsernameLinkOut.Success -> {
+              assertEquals(
+                expected._0,
+                assertIs<RequestResult.Success<Username?>>(actual, actual.toString()).result?.username,
+              )
+            }
+
+            LookUpUsernameLinkOut.NotFound -> {
+              assertNull(assertIs<RequestResult.Success<Username?>>(actual).result)
+            }
+
+            LookUpUsernameLinkOut.LinkDataTooShort -> {
+              actual.assertNonSuccess<_, _, UsernameLinkInvalidLinkData>()
+            }
+
+            LookUpUsernameLinkOut.MissingResponse -> {
+              assertIs<RequestResult.ApplicationError>(actual)
+            }
+          }
+        },
+      )
+    }
 }

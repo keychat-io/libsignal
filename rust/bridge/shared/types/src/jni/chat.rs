@@ -11,32 +11,30 @@ use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::Unauth;
 
 use super::*;
-// TODO: This re-export is because of the jni_arg_type macro expecting all bridging structs to be
-// under the jni module; eventually we should be able to remove it.
-pub use crate::net::chat::{JavaBridgeChatListener, JavaBridgeProvisioningListener};
 
 fn attach_and_log_on_error(
     vm: &JavaVM,
     name: &'static str,
-    operation: impl FnOnce(&mut JNIEnv<'_>) -> Result<(), BridgeLayerError>,
+    operation: impl FnOnce(&mut jni::Env<'_>) -> Result<(), BridgeLayerError>,
 ) {
     let attach_and_run = move || {
-        let mut env = vm.attach_current_thread().expect("can attach thread");
-        env.with_local_frame(REASONABLE_JNI_BACKGROUND_THREAD_FRAME_SIZE, |env| {
-            Ok(operation(env))
-        })
-        .check_exceptions(&mut env, name)
-        .unwrap_or_else(Err)
+        vm.attach_current_thread_for_scope(|env| Ok::<_, jni::errors::Error>(operation(env)))
     };
     match attach_and_run() {
-        Ok(()) => {}
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log::error!("failed to report {name}: {e}")
+        }
         Err(e) => {
             log::error!("failed to report {name}: {e}")
         }
     }
 }
 
-pub type JavaConnectChatBridge<'a> = JObject<'a>;
+crate::jni_custom_spellings! {
+    #[kt = "ConnectChatBridge"]
+    pub struct JavaConnectChatBridge<'a>(pub JObject<'a>);
+}
 
 const CONNECTION_MANAGER_CLASS: ClassName =
     ClassName("org.signal.libsignal.net.Network$ConnectionManager");
@@ -45,7 +43,7 @@ const CONNECTION_MANAGER_CLASS: ClassName =
 pub struct JniConnectChatBridge {
     vm: JavaVM,
     /// Guaranteed to be a [`CONNECTION_MANAGER_CLASS`].
-    connection_manager: GlobalRef,
+    connection_manager: Global<JObject<'static>>,
 }
 
 #[derive(Debug)]
@@ -56,7 +54,7 @@ pub struct JniConnectChat {
 
 impl JniConnectChatBridge {
     pub fn new(
-        env: &mut JNIEnv<'_>,
+        env: &mut jni::Env<'_>,
         connection_manager: &JObject,
     ) -> Result<Self, BridgeLayerError> {
         check_jobject_type(env, connection_manager, CONNECTION_MANAGER_CLASS)?;

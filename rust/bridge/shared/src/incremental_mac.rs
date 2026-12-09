@@ -3,10 +3,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
-use crypto_common::KeyInit;
-use hmac::Hmac;
+use hmac::digest::OutputSizeUser;
 use hmac::digest::typenum::Unsigned;
-use hmac::digest::{OutputSizeUser, crypto_common};
+use hmac::{Hmac, KeyInit as _};
 use libsignal_bridge_macros::*;
 use libsignal_bridge_types::incremental_mac::*;
 use libsignal_protocol::incremental_mac::{Incremental, calculate_chunk_size};
@@ -72,14 +71,11 @@ pub fn ValidatingMac_Initialize(
     }
     let incremental = Incremental::new(hmac, chunk_size as usize);
     const MAC_SIZE: usize = <Digest as OutputSizeUser>::OutputSize::USIZE;
-    // TODO: When we reach an MSRV of 1.88, we can use as_chunks instead.
-    let macs = digests.chunks_exact(MAC_SIZE);
-    if !macs.remainder().is_empty() {
+    let (macs, macs_remainder) = digests.as_chunks::<MAC_SIZE>();
+    if !macs_remainder.is_empty() {
         return None;
     }
-    Some(ValidatingMac(Some(incremental.validating(macs.map(
-        |chunk| <&[u8; MAC_SIZE]>::try_from(chunk).expect("split into correct size already"),
-    )))))
+    Some(ValidatingMac(Some(incremental.validating(macs.iter()))))
 }
 
 #[bridge_fn]

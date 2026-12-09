@@ -5,8 +5,8 @@
 
 use std::default::Default;
 
-use libsignal_core::{Aci, E164, Pni};
-use libsignal_net_infra::errors::{LogSafeDisplay, RetryLater, TransportConnectError};
+use libsignal_core::{Aci, E164, LogSafeDisplay, Pni};
+use libsignal_net_infra::errors::{RetryLater, TransportConnectError};
 use libsignal_net_infra::route::{RouteProvider, UnresolvedWebsocketServiceRoute};
 use libsignal_net_infra::ws::attested::{
     AttestedConnection, AttestedConnectionError, AttestedProtocolError,
@@ -20,8 +20,8 @@ use uuid::Uuid;
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
 use crate::auth::Auth;
-use crate::connect_state::{ConnectionResources, WebSocketTransportConnectorFactory};
-use crate::enclave::{Cdsi, EndpointParams};
+use crate::connect_state::{ConnectionResources, ServiceName, WebSocketTransportConnectorFactory};
+use crate::enclave::{EnclaveKind, EndpointParams, NewHandshake};
 use crate::proto::cds2::{ClientRequest, ClientResponse};
 
 trait FixedLengthSerializable {
@@ -142,20 +142,17 @@ impl TryFrom<ClientResponse> for LookupResponse {
             debug_permits_used,
         } = response;
 
-        if e164_pni_aci_triples.len() % LookupResponseEntry::SERIALIZED_LEN != 0 {
+        let (record_chunks, record_remainder) =
+            e164_pni_aci_triples.as_chunks::<{ LookupResponseEntry::SERIALIZED_LEN }>();
+
+        if !record_remainder.is_empty() {
             return Err(CdsiProtocolError::InvalidNumberOfBytes {
                 actual_length: e164_pni_aci_triples.len(),
             });
         }
-
-        // TODO: Use as_chunks when we reach MSRV 1.88.
-        let records = e164_pni_aci_triples
-            .chunks(LookupResponseEntry::SERIALIZED_LEN)
-            .flat_map(|record| {
-                LookupResponseEntry::try_parse_from(
-                    record.try_into().expect("chunk size is correct"),
-                )
-            })
+        let records = record_chunks
+            .iter()
+            .flat_map(LookupResponseEntry::try_parse_from)
             .collect();
 
         Ok(Self {
@@ -303,15 +300,23 @@ struct RateLimitExceededResponse {
 pub struct ClientResponseCollector(CdsiConnection);
 
 impl CdsiConnection {
-    pub async fn connect_with(
+    pub async fn connect_with<Kind: EnclaveKind + NewHandshake>(
         connection_resources: ConnectionResources<'_, impl WebSocketTransportConnectorFactory>,
+        service: ServiceName,
         route_provider: impl RouteProvider<Route = UnresolvedWebsocketServiceRoute>,
         ws_config: crate::infra::ws::Config,
-        params: &EndpointParams<'_, Cdsi>,
+        params: &EndpointParams<'_, Kind>,
         auth: &Auth,
     ) -> Result<Self, LookupError> {
         let (connection, _route_info) = connection_resources
-            .connect_attested_ws(route_provider, auth, ws_config, "cdsi".into(), params)
+            .connect_attested_ws(
+                service,
+                route_provider,
+                auth,
+                ws_config,
+                "cdsi".into(),
+                move |attestation_message| Kind::new_handshake(params, attestation_message),
+            )
             .await?;
         Ok(Self(connection))
     }
@@ -501,6 +506,7 @@ mod test {
     use super::*;
     use crate::auth::Auth;
     use crate::connect_state::{ConnectState, SUGGESTED_CONNECT_CONFIG};
+    use crate::enclave::AnyEnclaveEndpoint as _;
     use crate::env::StaticIpOrder;
 
     #[test]
@@ -978,6 +984,7 @@ mod test {
                 network_change_event: &network_change_event,
                 confirmation_header_name: None,
             },
+            env.cdsi.domain_config.connect.service,
             DirectOrProxyProvider::direct(
                 env.cdsi
                     .enclave_websocket_provider(EnableDomainFronting::No),

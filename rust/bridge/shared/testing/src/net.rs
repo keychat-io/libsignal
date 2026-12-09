@@ -6,13 +6,14 @@
 use std::num::NonZeroU16;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use libsignal_bridge_macros::*;
 use libsignal_bridge_types::net::chat::ServerMessageAck;
 use libsignal_bridge_types::net::{BuildVariant, ConnectionManager, TokioAsyncContext};
 use libsignal_core::E164;
 use libsignal_net::cdsi::{CdsiProtocolError, LookupError, LookupResponse, LookupResponseEntry};
 use libsignal_net::infra::errors::RetryLater;
+use libsignal_net::infra::route::HttpVersion;
 use libsignal_net::infra::ws::attested::AttestedProtocolError;
+use libsignal_net::svr2::Error as Svr2Error;
 use libsignal_protocol::{Aci, Pni};
 use nonzero_ext::nonzero;
 use uuid::Uuid;
@@ -49,6 +50,12 @@ async fn TESTING_CdsiLookupResponseConvert() -> LookupResponse {
         ],
         debug_permits_used: DEBUG_PERMITS_USED,
     }
+}
+
+/// Returns the SVR2 error produced when a restored blob cannot be decrypted.
+#[bridge_fn(jni = false, ffi = false)]
+fn TESTING_Svr2MasterKeyRestoreError() -> Result<(), Svr2Error> {
+    Err(Svr2Error::DecryptionError)
 }
 
 macro_rules! make_error_testing_enum {
@@ -145,11 +152,12 @@ fn TESTING_ServerMessageAck_Create() -> ServerMessageAck {
 #[bridge_fn(jni = false, ffi = false)]
 fn TESTING_ConnectionManager_newLocalOverride(
     userAgent: String,
-    chatPort: AsType<NonZeroU16, u16>,
-    cdsiPort: AsType<NonZeroU16, u16>,
-    svr2Port: AsType<NonZeroU16, u16>,
-    svrBPort: AsType<NonZeroU16, u16>,
+    chatPort: AsType<NonZeroU16, u16, { str_as_int("chatPort") }>,
+    cdsiPort: AsType<NonZeroU16, u16, { str_as_int("cdsiPort") }>,
+    svr2Port: AsType<NonZeroU16, u16, { str_as_int("svr2Port") }>,
+    svrBPort: AsType<NonZeroU16, u16, { str_as_int("svrBPort") }>,
     rootCertificateDer: &[u8],
+    http_version: u8,
 ) -> ConnectionManager {
     let ports = net_env::LocalhostEnvPortConfig {
         chat_port: chatPort.into_inner(),
@@ -157,8 +165,13 @@ fn TESTING_ConnectionManager_newLocalOverride(
         svr2_port: svr2Port.into_inner(),
         svrb_port: svrBPort.into_inner(),
     };
+    let http_version = match http_version {
+        1 => HttpVersion::Http1_1,
+        2 => HttpVersion::Http2,
+        _ => panic!("invalid HTTP version {http_version}"),
+    };
 
-    let env = net_env::localhost_test_env_with_ports(ports, rootCertificateDer);
+    let env = net_env::localhost_test_env_with_ports(ports, rootCertificateDer, http_version);
     ConnectionManager::new_from_static_environment(
         env,
         userAgent.as_str(),

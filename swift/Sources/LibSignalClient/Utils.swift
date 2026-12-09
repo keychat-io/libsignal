@@ -128,16 +128,6 @@ internal func invokeFnReturningUuid(fn: (UnsafeMutablePointer<SignalUuid>?) -> S
     return UUID(uuid: try invokeFnReturningValueByPointer(.init(), fn: fn).bytes)
 }
 
-internal func invokeFnReturningOptionalUuid(
-    fn: (UnsafeMutablePointer<SignalOptionalUuid>?) -> SignalFfiErrorRef?
-) throws -> UUID? {
-    let output = try invokeFnReturningValueByPointer(.init(), fn: fn)
-    if output.present == false {
-        return nil
-    }
-    return UUID(uuid: output.bytes)
-}
-
 internal func invokeFnReturningServiceId<Id: ServiceId>(
     fn: (UnsafeMutablePointer<ServiceIdStorage>?) -> SignalFfiErrorRef?
 ) throws -> Id {
@@ -313,6 +303,13 @@ extension Optional where Wrapped: StringProtocol {
             return try body(nil)
         }
         return try wrapped.withCString(body)
+    }
+}
+
+extension Array {
+    internal init(reservingCapacity capacity: Int) {
+        self.init()
+        reserveCapacity(capacity)
     }
 }
 

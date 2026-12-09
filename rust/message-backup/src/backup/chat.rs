@@ -24,6 +24,9 @@ use crate::backup::{
 };
 use crate::proto::backup as proto;
 
+mod admin_deleted;
+use admin_deleted::*;
+
 mod contact_message;
 use contact_message::*;
 
@@ -98,6 +101,10 @@ pub enum ChatError {
     Style(#[from] ChatStyleError),
     /// {0}
     InvalidTimestamp(#[from] TimestampError),
+    /// chat with {0:?} is not a group but sets {1}
+    GroupOnlyNotifySetting(RecipientId, &'static str),
+    /// conflicting dontNotifyForMentionsIfMuted and notifyForMentionsIfMuted in chat with {0:?}
+    MentionsIfMutedConflict(RecipientId),
 }
 
 #[derive(Debug, displaydoc::Display, thiserror::Error)]
@@ -203,8 +210,8 @@ pub enum ChatItemError {
     ExpirationTimerChangeNotFromContact,
     /// profile change not from contact
     ProfileChangeNotFromContact,
-    /// thread merge not from ACI
-    ThreadMergeNotFromAci,
+    /// thread merge not from ACI contact or Self
+    ThreadMergeNotFromAciOrSelf,
     /// session switchover from release notes
     SessionSwitchoverFromReleaseNotes,
     /// call not from contact or self
@@ -223,6 +230,10 @@ pub enum ChatItemError {
     PaymentNotificationNotInContactThread(DestinationKind),
     /// direct story reply found in {0:?} chat
     DirectStoryReplyNotInContactThread(DestinationKind),
+    /// private reply quote found in {0:?} chat
+    PrivateReplyNotInContactThread(DestinationKind),
+    /// private reply quotes a message that wasn't authored by the recipient of the reply
+    PrivateReplyQuoteAuthorMismatch,
     /// chat update not in contact thread: {0:?}
     ChatUpdateNotInContactThread(SimpleChatUpdate),
     /// unexpected update message in Release Notes
@@ -259,6 +270,10 @@ pub enum ChatItemError {
     PinMessageToReleaseNotes,
     /// invalid pin message {0}
     InvalidPinMessage(#[from] PinMessageError),
+    /// admin deleted message: {0}
+    AdminDeletedMessage(#[from] AdminDeletedMessageError),
+    /// admin deleted message in non-group chat: {0:?}
+    AdminDeletedNotInGroup(DestinationKind),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -338,6 +353,10 @@ pub struct ChatData<M: Method + ReferencedTypes> {
     pub style: Option<ChatStyle<M>>,
     pub pinned_order: Option<PinOrder>,
     pub dont_notify_for_mentions_if_muted: bool,
+    pub notify_for_calls_if_muted: Option<bool>,
+    pub notify_for_mentions_if_muted: Option<bool>,
+    pub notify_for_replies_if_muted: Option<bool>,
+    pub show_unread_reminders: Option<bool>,
     pub marked_unread: bool,
     pub archived: bool,
 }
@@ -394,6 +413,7 @@ pub enum ChatItemMessage<M: Method + ReferencedTypes> {
     ViewOnce(ViewOnceMessage<M::RecipientReference>),
     DirectStoryReply(DirectStoryReplyMessage<M::RecipientReference>),
     Poll(Poll<M::RecipientReference>),
+    AdminDeleted(AdminDeletedMessage<M::RecipientReference>),
 }
 
 const CHAT_ITEM_MESSAGE_SIZE_LIMIT: usize = 200;
@@ -420,6 +440,9 @@ static_assertions::const_assert!(
 );
 static_assertions::const_assert!(
     std::mem::size_of::<ViewOnceMessage<RecipientId>>() < CHAT_ITEM_MESSAGE_SIZE_LIMIT
+);
+static_assertions::const_assert!(
+    std::mem::size_of::<AdminDeletedMessage<RecipientId>>() < CHAT_ITEM_MESSAGE_SIZE_LIMIT
 );
 
 #[derive(Debug, serde::Serialize, strum::EnumDiscriminants)]
@@ -503,6 +526,10 @@ impl<
             markedUnread,
             dontNotifyForMentionsIfMuted,
             style,
+            notifyForCallsIfMuted,
+            notifyForMentionsIfMuted,
+            notifyForRepliesIfMuted,
+            showUnreadReminders,
             special_fields: _,
         } = self;
 
@@ -513,11 +540,31 @@ impl<
         let cached_recipient_info = ChatRecipientKind::try_from(recipient_data)
             .map_err(|kind| ChatError::InvalidRecipient(recipient_id, kind))?;
 
-        let pinned_order = pinnedOrder.map(PinOrder);
-        if let Some(pinned_order) = pinned_order {
-            if let Some(_recipient) = context.lookup(&pinned_order) {
-                return Err(ChatError::DuplicatePinnedOrder(pinned_order));
+        if cached_recipient_info.is_group() {
+            // if notifyForMentionsIfMuted is unset - the client may not know about it yet, so don't check for conflicts
+            if dontNotifyForMentionsIfMuted && notifyForMentionsIfMuted == Some(true) {
+                return Err(ChatError::MentionsIfMutedConflict(recipient_id));
             }
+        } else {
+            if notifyForMentionsIfMuted.is_some() {
+                return Err(ChatError::GroupOnlyNotifySetting(
+                    recipient_id,
+                    "notifyForMentionsIfMuted",
+                ));
+            }
+            if notifyForRepliesIfMuted.is_some() {
+                return Err(ChatError::GroupOnlyNotifySetting(
+                    recipient_id,
+                    "notifyForRepliesIfMuted",
+                ));
+            }
+        }
+
+        let pinned_order = pinnedOrder.map(PinOrder);
+        if let Some(pinned_order) = pinned_order
+            && let Some(_recipient) = context.lookup(&pinned_order)
+        {
+            return Err(ChatError::DuplicatePinnedOrder(pinned_order));
         };
 
         let style = style
@@ -548,6 +595,10 @@ impl<
             archived,
             marked_unread: markedUnread,
             dont_notify_for_mentions_if_muted: dontNotifyForMentionsIfMuted,
+            notify_for_calls_if_muted: notifyForCallsIfMuted,
+            notify_for_mentions_if_muted: notifyForMentionsIfMuted,
+            notify_for_replies_if_muted: notifyForRepliesIfMuted,
+            show_unread_reminders: showUnreadReminders,
         })
     }
 }
@@ -591,7 +642,8 @@ impl<
             (
                 MinimalRecipientData::Group { .. }
                 | MinimalRecipientData::DistributionList { .. }
-                | MinimalRecipientData::CallLink { .. },
+                | MinimalRecipientData::CallLink { .. }
+                | MinimalRecipientData::DeletedContact,
                 _,
             ) => Err(ChatItemError::InvalidAuthor(
                 author_id,
@@ -669,10 +721,9 @@ impl<
 
         if let (crate::backup::Purpose::TakeoutExport, ChatItemMessage::ViewOnce(view_once)) =
             (purpose, &message)
+            && view_once.attachment.is_some()
         {
-            if view_once.attachment.is_some() {
-                return Err(InvalidExpiration::NotAllowedForPurpose(purpose).into());
-            }
+            return Err(InvalidExpiration::NotAllowedForPurpose(purpose).into());
         }
 
         if !revisions.is_empty() {
@@ -686,7 +737,8 @@ impl<
                 | ChatItemMessage::PaymentNotification(_)
                 | ChatItemMessage::GiftBadge(_)
                 | ChatItemMessage::ViewOnce(_)
-                | ChatItemMessage::Poll(_) => {
+                | ChatItemMessage::Poll(_)
+                | ChatItemMessage::AdminDeleted(_) => {
                     return Err(ChatItemError::NonStandardMessageHasRevisions);
                 }
             }
@@ -845,6 +897,7 @@ impl<M: Method + ReferencedTypes> ChatItemData<M> {
         &self,
         recipient_ref: &M::RecipientReference,
         recipient_data: &ChatRecipientKind,
+        self_recipient: Option<&M::RecipientReference>,
     ) -> Result<(), ChatItemError> {
         match self.cached_author_kind {
             ChatItemAuthorKind::Contact { .. } => match recipient_data {
@@ -912,6 +965,71 @@ impl<M: Method + ReferencedTypes> ChatItemData<M> {
                     ));
                 }
             }
+            ChatItemMessage::AdminDeleted(_) => {
+                // Admin deleted messages can only appear in group chats
+                if !matches!(recipient_data, ChatRecipientKind::Group) {
+                    return Err(ChatItemError::AdminDeletedNotInGroup(
+                        (*recipient_data).into(),
+                    ));
+                }
+            }
+        }
+
+        self.validate_private_reply(recipient_ref, recipient_data, self_recipient)?;
+        for revision in &self.revisions {
+            revision.validate_private_reply(recipient_ref, recipient_data, self_recipient)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_private_reply(
+        &self,
+        recipient_ref: &M::RecipientReference,
+        recipient_data: &ChatRecipientKind,
+        self_recipient: Option<&M::RecipientReference>,
+    ) -> Result<(), ChatItemError> {
+        let quote = match &self.message {
+            ChatItemMessage::Standard(message) => message.quote.as_deref(),
+            ChatItemMessage::Voice(message) => message.quote.as_ref(),
+            ChatItemMessage::Contact(_)
+            | ChatItemMessage::Sticker(_)
+            | ChatItemMessage::RemoteDeleted
+            | ChatItemMessage::Update(_)
+            | ChatItemMessage::PaymentNotification(_)
+            | ChatItemMessage::GiftBadge(_)
+            | ChatItemMessage::ViewOnce(_)
+            | ChatItemMessage::DirectStoryReply(_)
+            | ChatItemMessage::Poll(_)
+            | ChatItemMessage::AdminDeleted(_) => None,
+        };
+        let Some(quote) = quote.filter(|quote| quote.private_reply.is_some()) else {
+            return Ok(());
+        };
+
+        match recipient_data {
+            ChatRecipientKind::Contact { has_aci: _ } => {}
+            ChatRecipientKind::Self_
+            | ChatRecipientKind::ReleaseNotes
+            | ChatRecipientKind::Group => {
+                return Err(ChatItemError::PrivateReplyNotInContactThread(
+                    (*recipient_data).into(),
+                ));
+            }
+        }
+
+        let quotes_reply_recipient = match self.cached_author_kind {
+            // We sent the reply, so the quoted message must be from the other person.
+            ChatItemAuthorKind::Self_ => M::is_same_reference(&quote.author, recipient_ref),
+            // The other person sent the reply, so the quoted message must be ours.
+            ChatItemAuthorKind::Contact { .. } => self_recipient
+                .is_some_and(|self_recipient| M::is_same_reference(&quote.author, self_recipient)),
+            // Release notes messages only appear in the release notes chat, which was rejected
+            // above.
+            ChatItemAuthorKind::ReleaseNotes => false,
+        };
+        if !quotes_reply_recipient {
+            return Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
         }
 
         Ok(())
@@ -995,7 +1113,8 @@ impl<R: Clone, C: LookupPair<RecipientId, MinimalRecipientData, R> + ReportUnusu
             MinimalRecipientData::Group { .. }
             | MinimalRecipientData::DistributionList { .. }
             | MinimalRecipientData::ReleaseNotes
-            | MinimalRecipientData::CallLink { .. } => Err(OutgoingSendError::InvalidRecipient(
+            | MinimalRecipientData::CallLink { .. }
+            | MinimalRecipientData::DeletedContact => Err(OutgoingSendError::InvalidRecipient(
                 recipient_id,
                 *recipient_data.as_ref(),
             )),
@@ -1113,6 +1232,9 @@ impl<
                 ChatItemMessage::DirectStoryReply(message.try_into_with(context)?)
             }
             Item::Poll(poll) => ChatItemMessage::Poll(poll.try_into_with(context)?),
+            Item::AdminDeletedMessage(message) => {
+                ChatItemMessage::AdminDeleted(message.try_into_with(context)?)
+            }
         })
     }
 }
@@ -1197,8 +1319,43 @@ mod test {
                 archived: false,
                 marked_unread: false,
                 dont_notify_for_mentions_if_muted: false,
+                notify_for_calls_if_muted: None,
+                notify_for_mentions_if_muted: None,
+                notify_for_replies_if_muted: None,
+                show_unread_reminders: None,
             })
         );
+    }
+
+    #[test]
+    fn chat_notify_settings() {
+        const VALUES: [Option<bool>; 3] = [None, Some(true), Some(false)];
+
+        for (calls, mentions, replies, reminders) in
+            itertools::iproduct!(VALUES, VALUES, VALUES, VALUES)
+        {
+            let mut chat = proto::Chat::test_data();
+            // The mention and reply settings are only allowed on group chats.
+            chat.recipientId = TestContext::GROUP_ID.0;
+            chat.notifyForCallsIfMuted = calls;
+            chat.notifyForMentionsIfMuted = mentions;
+            chat.notifyForRepliesIfMuted = replies;
+            chat.showUnreadReminders = reminders;
+
+            let chat: ChatData<Store> = chat
+                .try_into_with(&TestContext::default())
+                .expect("valid chat");
+
+            assert_eq!(
+                (
+                    chat.notify_for_calls_if_muted,
+                    chat.notify_for_mentions_if_muted,
+                    chat.notify_for_replies_if_muted,
+                    chat.show_unread_reminders,
+                ),
+                (calls, mentions, replies, reminders)
+            );
+        }
     }
 
     #[test_case(|x| {
@@ -1222,8 +1379,38 @@ mod test {
         x.recipientId = TestContext::CALL_LINK_ID.0;
     } => Err(ChatError::InvalidRecipient(TestContext::CALL_LINK_ID, DestinationKind::CallLink)); "call link chat")]
     #[test_case(|x| {
+        x.recipientId = TestContext::DELETED_CONTACT_ID.0;
+    } => Err(ChatError::InvalidRecipient(TestContext::DELETED_CONTACT_ID, DestinationKind::DeletedContact)); "deleted contact chat")]
+    #[test_case(|x| {
         x.recipientId = 0;
     } => Err(ChatError::NoRecipient(RecipientId(0))); "unknown recipient")]
+    #[test_case(|x| {
+        x.notifyForMentionsIfMuted = Some(true);
+    } => Err(ChatError::GroupOnlyNotifySetting(TestContext::CONTACT_ID, "notifyForMentionsIfMuted"));
+    "notify for mentions outside a group")]
+    #[test_case(|x| {
+        x.notifyForRepliesIfMuted = Some(true);
+    } => Err(ChatError::GroupOnlyNotifySetting(TestContext::CONTACT_ID, "notifyForRepliesIfMuted"));
+    "notify for replies outside a group")]
+    #[test_case(|x| {
+        x.recipientId = TestContext::GROUP_ID.0;
+        x.dontNotifyForMentionsIfMuted = true;
+        x.notifyForMentionsIfMuted = Some(false);
+    } => Ok(()); "dont notify agrees with notify for mentions")]
+    #[test_case(|x| {
+        x.recipientId = TestContext::GROUP_ID.0;
+        x.dontNotifyForMentionsIfMuted = true;
+        x.notifyForMentionsIfMuted = Some(true);
+    } => Err(ChatError::MentionsIfMutedConflict(TestContext::GROUP_ID));
+    "dont notify conflicts with notify for mentions")]
+    #[test_case(|x| {
+        x.recipientId = TestContext::GROUP_ID.0;
+        x.dontNotifyForMentionsIfMuted = true;
+        x.notifyForMentionsIfMuted = None;
+    } => Ok(()); "dont notify without notify for mentions")]
+    #[test_case(|x| {
+        x.dontNotifyForMentionsIfMuted = true;
+    } => Ok(()); "dont notify alone outside a group")]
     fn chat(modifier: fn(&mut proto::Chat)) -> Result<(), ChatError> {
         let mut chat = proto::Chat::test_data();
         modifier(&mut chat);
@@ -1262,6 +1449,7 @@ mod test {
 
     #[test_case(|x| x.authorId = 0xffff => Err(ChatItemError::AuthorNotFound(RecipientId(0xffff))); "unknown_author")]
     #[test_case(|x| x.authorId = TestContext::GROUP_ID.0 => Err(ChatItemError::InvalidAuthor(TestContext::GROUP_ID, DestinationKind::Group)); "invalid author")]
+    #[test_case(|x| x.authorId = TestContext::DELETED_CONTACT_ID.0 => Err(ChatItemError::InvalidAuthor(TestContext::DELETED_CONTACT_ID, DestinationKind::DeletedContact)); "deleted contact author")]
     #[test_case(|x| x.authorId = TestContext::PNI_ONLY_ID.0 => Err(ChatItemError::IncomingMessageFromContactWithoutAciOrE164(TestContext::PNI_ONLY_ID)); "pni-only author")]
     #[test_case(|x| x.directionalDetails = None => Err(ChatItemError::NoDirection(HasUnknownFields::No)); "no_direction")]
     #[test_case(|x| {
@@ -1322,6 +1510,18 @@ mod test {
             }
             .into(),
         ) => Err(ChatItemError::Outgoing(OutgoingSendError::InvalidRecipient(TestContext::GROUP_ID, DestinationKind::Group))); "outgoing invalid recipient"
+    )]
+    #[test_case(
+        |x| x.directionalDetails = Some(
+            proto::chat_item::OutgoingMessageDetails {
+                sendStatus: vec![proto::SendStatus {
+                    recipientId: TestContext::DELETED_CONTACT_ID.0,
+                    ..proto::SendStatus::test_data()
+                }],
+                ..proto::chat_item::OutgoingMessageDetails::test_data()
+            }
+            .into(),
+        ) => Err(ChatItemError::Outgoing(OutgoingSendError::InvalidRecipient(TestContext::DELETED_CONTACT_ID, DestinationKind::DeletedContact))); "outgoing deleted contact recipient"
     )]
     #[test_case(|x| x.directionalDetails = Some(proto::chat_item::DirectionlessMessageDetails::default().into()) => Err(ChatItemError::DirectionlessMessage); "directionless_non_update")]
     #[test_case(|x| {
@@ -1781,7 +1981,186 @@ mod test {
 
         let item: ChatItemData<Store> =
             message.try_into_with(&context).expect("valid in isolation");
+        let (_, self_data) = context.lookup_pair(&TestContext::SELF_ID).expect("present");
         let (minimal_data, full_data) = context.lookup_pair(&recipient_id).expect("present");
-        item.validate_chat_recipient(full_data, &minimal_data.try_into().unwrap())
+        item.validate_chat_recipient(
+            full_data,
+            &minimal_data.try_into().unwrap(),
+            Some(self_data),
+        )
+    }
+
+    fn quote_mut(item: &mut proto::ChatItem) -> &mut proto::Quote {
+        let message = assert_matches!(
+            &mut item.item,
+            Some(proto::chat_item::Item::StandardMessage(message)) => message
+        );
+        message.quote.as_mut().expect("has quote")
+    }
+
+    fn make_outgoing(item: &mut proto::ChatItem) {
+        item.authorId = TestContext::SELF_ID.0;
+        item.directionalDetails =
+            Some(proto::chat_item::OutgoingMessageDetails::test_data().into());
+    }
+
+    // The test ChatItem is an incoming message from CONTACT_ID that quotes a message from Self.
+    #[test_case(TestContext::CONTACT_ID, |_| {} => Ok(()); "no private reply")]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0) =>
+        Ok(());
+        "incoming quoting self"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| quote_mut(x).set_unknownPrivateReply(true) =>
+        Ok(());
+        "incoming quoting self with unknown group"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::CONTACT_ID.0;
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "incoming quoting sender"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            quote_mut(x).set_unknownPrivateReply(true);
+            quote_mut(x).authorId = TestContext::E164_ONLY_ID.0;
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "incoming quoting third party with unknown group"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| quote_mut(x).authorId = TestContext::E164_ONLY_ID.0 =>
+        Ok(());
+        "regular quote of third party"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            make_outgoing(x);
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::CONTACT_ID.0;
+        } => Ok(());
+        "outgoing quoting chat recipient"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            make_outgoing(x);
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "outgoing quoting self"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            make_outgoing(x);
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::E164_ONLY_ID.0;
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "outgoing quoting third party"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::DELETED_CONTACT_ID.0;
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "incoming quoting deleted contact"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            make_outgoing(x);
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::DELETED_CONTACT_ID.0;
+        } => Err(ChatItemError::PrivateReplyQuoteAuthorMismatch);
+        "outgoing quoting deleted contact"
+    )]
+    #[test_case(
+        TestContext::GROUP_ID,
+        |x| quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0) =>
+        Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Group));
+        "in group chat"
+    )]
+    #[test_case(
+        TestContext::GROUP_ID,
+        |x| quote_mut(x).set_unknownPrivateReply(true) =>
+        Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Group));
+        "unknown group in group chat"
+    )]
+    #[test_case(
+        TestContext::GROUP_ID,
+        |x| {
+            // The chat check comes first, even when the quoted author is also wrong.
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            quote_mut(x).authorId = TestContext::CONTACT_ID.0;
+        } => Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Group));
+        "in group chat with wrong author"
+    )]
+    #[test_case(
+        TestContext::SELF_ID,
+        |x| {
+            make_outgoing(x);
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+        } => Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Self_));
+        "in Note to Self"
+    )]
+    #[test_case(
+        TestContext::GROUP_ID,
+        |x| {
+            x.item = Some(proto::chat_item::Item::StandardMessage(
+                proto::StandardMessage::test_voice_message_data(),
+            ));
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+        } => Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Group));
+        "voice message in group chat"
+    )]
+    #[test_case(
+        TestContext::CONTACT_ID,
+        |x| {
+            x.item = Some(proto::chat_item::Item::StandardMessage(
+                proto::StandardMessage::test_voice_message_data(),
+            ));
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+        } => Ok(());
+        "voice message in 1:1 chat"
+    )]
+    #[test_case(
+        TestContext::GROUP_ID,
+        |x| {
+            let mut revision = proto::ChatItem::test_data();
+            quote_mut(&mut revision).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+            x.revisions = vec![revision];
+        } => Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::Group));
+        "revision in group chat"
+    )]
+    #[test_case(
+        TestContext::RELEASE_NOTES_ID,
+        |x| {
+            x.authorId = TestContext::RELEASE_NOTES_ID.0;
+            quote_mut(x).set_unknownPrivateReply(true);
+        } => Err(ChatItemError::PrivateReplyNotInContactThread(DestinationKind::ReleaseNotes));
+        "in Release Notes"
+    )]
+    #[test_case(
+        TestContext::E164_ONLY_ID,
+        |x| {
+            x.authorId = TestContext::E164_ONLY_ID.0;
+            quote_mut(x).set_privateReplyGroupRecipientId(TestContext::GROUP_ID.0);
+        } => Ok(());
+        "in 1:1 chat with contact without ACI"
+    )]
+    fn private_reply(
+        recipient_id: RecipientId,
+        modifier: fn(&mut proto::ChatItem),
+    ) -> Result<(), ChatItemError> {
+        validate_chat_recipient(recipient_id, modifier)
     }
 }

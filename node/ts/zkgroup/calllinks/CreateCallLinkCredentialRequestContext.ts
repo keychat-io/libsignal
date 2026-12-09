@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
+import type { Bytes } from '@signalapp/types';
 import { randomBytes } from 'node:crypto';
 
 import ByteArray from '../internal/ByteArray.js';
@@ -18,21 +19,21 @@ import { Aci } from '../../Address.js';
 export default class CreateCallLinkCredentialRequestContext extends ByteArray {
   private readonly __type?: never;
 
-  constructor(contents: Uint8Array) {
+  constructor(contents: Bytes) {
     super(
       contents,
       Native.CreateCallLinkCredentialRequestContext_CheckValidContents
     );
   }
 
-  static forRoomId(roomId: Uint8Array): CreateCallLinkCredentialRequestContext {
+  static forRoomId(roomId: Bytes): CreateCallLinkCredentialRequestContext {
     const random = randomBytes(RANDOM_LENGTH);
     return this.forRoomIdWithRandom(roomId, random);
   }
 
   static forRoomIdWithRandom(
-    roomId: Uint8Array,
-    random: Uint8Array
+    roomId: Bytes,
+    random: Bytes
   ): CreateCallLinkCredentialRequestContext {
     return new CreateCallLinkCredentialRequestContext(
       Native.CreateCallLinkCredentialRequestContext_NewDeterministic(

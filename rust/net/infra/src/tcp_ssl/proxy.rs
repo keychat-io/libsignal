@@ -16,6 +16,7 @@ use crate::route::{
 };
 
 pub mod https;
+pub mod reflector;
 pub mod socks;
 
 mod stream;
@@ -40,6 +41,7 @@ impl Connector<ConnectionProxyRoute<IpAddr>, ()> for StatelessProxied {
     ) -> Result<Self::Connection, Self::Error> {
         match route {
             ConnectionProxyRoute::Tls { proxy } => {
+                log::info!("[{log_tag}] attempting connection over TLS proxy");
                 let TlsRoute {
                     fragment: tls_fragment,
                     inner,
@@ -92,6 +94,12 @@ impl Connector<ConnectionProxyRoute<IpAddr>, ()> for StatelessProxied {
                 .connect(route, log_tag)
                 .map_ok(Into::into)
                 .await
+            }
+            ConnectionProxyRoute::Reflector(route) => {
+                LoggingConnector::new(self, reflector::LONG_FULL_CONNECT_THRESHOLD, "Reflector")
+                    .connect(route, log_tag)
+                    .map_ok(|stream| ProxyStream::Reflector(Box::new(stream)))
+                    .await
             }
         }
     }
@@ -215,7 +223,7 @@ pub(crate) mod testutil {
     impl TlsServer {
         pub(super) fn new(server: TcpServer, certificate: &CertifiedKey<rcgen::KeyPair>) -> Self {
             let ssl_acceptor = try_scoped(|| {
-                let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+                let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
                 builder.set_certificate(X509::from_der(certificate.cert.der())?.as_ref())?;
                 builder.set_private_key(
                     PKey::private_key_from_der(certificate.signing_key.serialized_der())?.as_ref(),
@@ -301,12 +309,13 @@ pub(crate) mod testutil {
     pub(super) async fn parse_sni_from_stream<S: AsyncRead + AsyncWrite + Unpin>(
         stream: S,
     ) -> (Vec<String>, BufStream<S>) {
-        /// Minimum acceptable size for a TCP segment.
+        /// Maximum size of a TLS plaintext record: a 5-byte header plus 2^14 bytes of payload.
         ///
         /// The first TLS frame sent by the client should fit within this.
-        const TCP_MIN_MSS: usize = 576;
+        const MAX_TLS_RECORD_SIZE: usize = 5 + (1 << 14);
 
-        let mut stream = tokio::io::BufStream::with_capacity(TCP_MIN_MSS, TCP_MIN_MSS, stream);
+        let mut stream =
+            tokio::io::BufStream::with_capacity(MAX_TLS_RECORD_SIZE, MAX_TLS_RECORD_SIZE, stream);
 
         let first_record = loop {
             // We're intentionally reading from the buffer without marking the
@@ -315,7 +324,13 @@ pub(crate) mod testutil {
             let buffer = stream.fill_buf().await.expect("can read");
             match tls_parser::parse_tls_plaintext(buffer) {
                 Ok((_, record)) => break record,
-                Err(tls_parser::Err::Incomplete(_)) => continue,
+                Err(tls_parser::Err::Incomplete(needed)) => {
+                    assert!(
+                        buffer.len() < MAX_TLS_RECORD_SIZE,
+                        "record exceeds the maximum TLS record size - still need {needed:?}"
+                    );
+                    continue;
+                }
                 Err(e) => panic!("failed to parse TLS: {e}"),
             }
         };

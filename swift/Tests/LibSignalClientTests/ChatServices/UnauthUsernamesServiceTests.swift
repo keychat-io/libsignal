@@ -13,6 +13,10 @@ import XCTest
 class UnauthUsernamesServiceTests: UnauthChatServiceTestBase<any UnauthUsernamesService> {
     override class var selector: SelectorCheck { .usernames }
 
+    override var grpcOverrides: [String] {
+        ["AccountsAnonymousLookupUsernameHash", "AccountsAnonymousLookupUsernameLink"]
+    }
+
     static let EXPECTED_USERNAME = "moxie.01"
     static let ENCRYPTED_USERNAME =
         "kj5ah-VbEgjpfJsNt-Wto2H626DRmJSVpYPy0yPOXA8kiSFkBCD8ysFlJ-Z3MhiAnt_R3Nm7ZY0W5fiRDLVbhaE2z-KO2xdf5NcVbkewCzhvveecS3hHskDp1aSfbvwTZNNGPmAuKWvJ1MPdHzsF0w"
@@ -64,38 +68,6 @@ class UnauthUsernamesServiceTests: UnauthChatServiceTestBase<any UnauthUsernames
         XCTAssertNil(responseFromServer)
     }
 
-    func testUsernameHashChallengeError() async throws {
-        let api = self.api
-        async let responseFuture = api.lookUpUsernameHash(Data([1, 2, 3, 4]))
-
-        let (request, id) = try await fakeRemote.getNextIncomingRequest()
-        XCTAssertEqual(request.method, "GET")
-
-        try fakeRemote.sendResponse(
-            requestId: id,
-            ChatResponse(
-                status: 428,
-                headers: ["content-type": "application/json"],
-                body: Data(
-                    """
-                    {
-                        "token": "not-legal-tender",
-                        "options": ["pushChallenge"]
-                    }
-                    """.utf8
-                )
-            )
-        )
-
-        do {
-            _ = try await responseFuture
-            XCTFail("should have failed")
-        } catch SignalError.rateLimitChallengeError(let token, let options, _) {
-            XCTAssertEqual(token, "not-legal-tender")
-            XCTAssertEqual(options, [.pushChallenge])
-        }
-    }
-
     func testUsernameHashServerSideError() async throws {
         let api = self.api
         async let responseFuture = api.lookUpUsernameHash(Data([1, 2, 3, 4]))
@@ -111,7 +83,7 @@ class UnauthUsernamesServiceTests: UnauthChatServiceTestBase<any UnauthUsernames
         do {
             _ = try await responseFuture
             XCTFail("should have failed")
-        } catch SignalError.networkProtocolError(_) {
+        } catch SignalError.ioError(_) {
         }
     }
 
@@ -206,7 +178,7 @@ class UnauthUsernamesServiceTests: UnauthChatServiceTestBase<any UnauthUsernames
         do {
             _ = try await responseFuture
             XCTFail("should have failed")
-        } catch SignalError.networkProtocolError(_) {
+        } catch SignalError.ioError(_) {
         }
     }
 
@@ -222,6 +194,37 @@ class UnauthUsernamesServiceTests: UnauthChatServiceTestBase<any UnauthUsernames
             XCTFail("should have failed")
         } catch SignalError.usernameLinkInvalidEntropyDataLength(_) {
         }
+    }
+}
+
+class UnauthUsernamesServiceGrpcTests: UnauthChatServiceTestBase<any UnauthUsernamesService> {
+    override class var selector: SelectorCheck { .usernames }
+
+    func testUsernameLinkLookup() async throws {
+        try await testGrpcCases(
+            try NativeTestingNice.TESTING_LookUpUsernameLinkTests(),
+            invoke: { api, args in
+                try await api.lookUpUsernameLink(args.uuid, entropy: args.entropy)
+            },
+            check: { (expected, actual: Result<Username?, _>) in
+                switch expected {
+                case .success(let username):
+                    XCTAssertEqual(try actual.get()?.value, username)
+                case .notFound:
+                    XCTAssertNil(try actual.get())
+                case .linkDataTooShort:
+                    if case .failure(SignalError.usernameLinkInvalid(_)) = actual {
+                    } else {
+                        XCTFail("expected .usernameLinkInvalid, got \(actual)")
+                    }
+                case .missingResponse:
+                    if case .failure(SignalError.networkProtocolError(_)) = actual {
+                    } else {
+                        XCTFail("expected .networkProtocolError, got \(actual)")
+                    }
+                }
+            }
+        )
     }
 }
 

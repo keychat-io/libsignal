@@ -1,10 +1,14 @@
 name: "Integration - Slow Tests"
 
+# WARNING: Make sure not to put any secrets in job-wide env vars
+# if they're available in the public repo! They could end up in
+# a public GitHub Actions cache.
 env:
   ANDROID_NDK_VERSION: 28.0.13004108
+  LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS: true
+  # These secrets are not defined in the public repo, so they won't accidentally get cached.
   LIBSIGNAL_TESTING_CDSI_ENCLAVE_SECRET: ${{secrets.CDSI_ENCLAVE_SECRET}}
   LIBSIGNAL_TESTING_PROXY_SERVER: ${{secrets.LIBSIGNAL_TESTING_PROXY_SERVER}}
-  LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS: true
   LIBSIGNAL_TESTING_SVRB_ENCLAVE_SECRET: ${{secrets.LIBSIGNAL_TESTING_SVRB_ENCLAVE_SECRET}}
 
 on:
@@ -40,7 +44,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
@@ -51,19 +55,19 @@ jobs:
         echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=${LIBSIGNAL_TESTING_IGNORE_KT_TESTS:-<unset>}"
     - run: make -C java
     - name: Upload JNI libraries
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: jniLibs
         path: java/android/src/main/jniLibs/*
         retention-days: 2
     - name: Upload full JARs
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: jars
         path: java/*/build/libs/*
         retention-days: 2
     - name: Upload full AARs
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: aars
         path: java/android/build/outputs/aar/*
@@ -76,7 +80,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
@@ -84,13 +88,13 @@ jobs:
       run: echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=true" >> "$GITHUB_ENV"
     - run: make -C java
     - name: Upload full JARs
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: jars-secondary
         path: java/*/build/libs/*
         retention-days: 2
     - name: Upload full AARs
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: aars-secondary
         path: java/android/build/outputs/aar/*
@@ -104,22 +108,22 @@ jobs:
 
     steps:
       - name: Download jars
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: jars
           path: a/jars/
       - name: Download jars (secondary)
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: jars-secondary
           path: b/jars/
       - name: Download aars
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: aars
           path: a/aars/
       - name: Download aars (secondary)
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: aars-secondary
           path: b/aars/
@@ -132,14 +136,18 @@ jobs:
     timeout-minutes: 60
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - run: 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"'
+
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
       if: ${{ github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.ignore_kt_tests == true) }}
       run: echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=true" >> "$GITHUB_ENV"
 
-    - run: sudo apt-get install protobuf-compiler
+    - run: sudo apt-get install -U protobuf-compiler
+
+    - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
 
     - run: ./gradlew :client:test :server:test -PskipAndroid -PjniTypeTagging -PjniCheckAnnotations
       working-directory: java
@@ -169,7 +177,7 @@ jobs:
             arch: x86_64
 
     steps:
-      - run: 'echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"'
+      - run: 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"'
 
       - name: Enable KT skip flag
         if: ${{ github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.ignore_kt_tests == true) }}
@@ -182,20 +190,20 @@ jobs:
             sudo udevadm control --reload-rules
             sudo udevadm trigger --name-match=kvm
 
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: recursive
 
       - name: Download JNI libraries
         id: download
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: jniLibs
           path: java/android/src/main/jniLibs/
 
       # From reactivecircus/android-emulator-runner
       - name: AVD cache
-        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         id: avd-cache
         with:
           path: |
@@ -205,40 +213,34 @@ jobs:
 
       - name: Create AVD and generate snapshot for caching
         if: steps.avd-cache.outputs.cache-hit != 'true'
-        uses: reactivecircus/android-emulator-runner@62dbb605bba737720e10b196cb4220d374026a6d # v2.33.0
+        uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         with:
           arch: ${{ matrix.arch }}
           api-level: ${{ matrix.api_level }}
           ndk: ${{ env.ANDROID_NDK_VERSION }}
           force-avd-creation: false
-          disk-size: 2048M
+          disk-size: 4096M
           emulator-options: -no-window -noaudio -no-boot-anim -no-metrics
           script: echo "Generated AVD snapshot for caching."
 
       - name: Run tests
-        uses: reactivecircus/android-emulator-runner@62dbb605bba737720e10b196cb4220d374026a6d # v2.33.0
+        uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
         with:
           arch: ${{ matrix.arch }}
           api-level: ${{ matrix.api_level }}
           ndk: ${{ env.ANDROID_NDK_VERSION }}
-          disk-size: 2048M
+          disk-size: 4096M
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -noaudio -no-boot-anim -no-metrics
           script: |
             adb logcat -c
             adb logcat > logcat.log &
-            LOGCAT_PID="$!"
-            echo "LOGCAT_PID=$LOGCAT_PID" >> "$GITHUB_ENV"
             ./gradlew android:connectedCheck android:packaging-test:connectedCheck -x makeJniLibrariesDesktop -x android:makeJniLibraries
           working-directory: java
 
-      - name: Stop logcat
-        if: always()
-        run: kill ${{ env.LOGCAT_PID}} || true
-
       - name: Upload logcat logs
         if: always()
-        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
             name: logcat-logs-api${{ matrix.api_level }}-${{ matrix.arch }}
             path: java/logcat.log
@@ -251,14 +253,16 @@ jobs:
     timeout-minutes: 60
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - run: 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"'
+
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
       if: ${{ github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.ignore_kt_tests == true) }}
       run: echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=true" >> "$GITHUB_ENV"
 
-    - run: sudo apt-get update && sudo apt-get install protobuf-compiler
+    - run: sudo apt-get install -U protobuf-compiler
 
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
 
@@ -278,22 +282,27 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
       if: ${{ github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.ignore_kt_tests == true) }}
       run: echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=true" >> "$GITHUB_ENV"
     - run: node/docker-prebuildify.sh
-    - run: npm ci && npm run tsc && npm run test
+    # We still want to run tests against our preferred version of Node.
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      with:
+        node-version-file: '.nvmrc'
+    - run: npm install -g pnpm
+    - run: pnpm ci && pnpm run tsc && pnpm run test
       working-directory: node
       env:
         PREBUILDS_ONLY: 1
     - name: Upload prebuilds
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: node-prebuilds
-        path: node/prebuilds
+        path: node/platform/linux/prebuilds
         retention-days: 2
 
   node-docker-secondary:
@@ -303,15 +312,15 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - run: node/docker-prebuildify.sh
     - name: Upload prebuilds
-      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       with:
         name: node-prebuilds-secondary
-        path: node/prebuilds
+        path: node/platform/linux/prebuilds
         retention-days: 2
 
   node-reproducibility:
@@ -322,25 +331,72 @@ jobs:
 
     steps:
     - name: Download prebuilds
-      uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
         name: node-prebuilds
         path: a/prebuilds/
     - name: Download prebuilds (secondary)
-      uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4.1.4
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
         name: node-prebuilds-secondary
         path: b/prebuilds/
     - run: diff -qr a/ b/
 
+  node:
+    name: Node
+    runs-on: ${{ matrix.os }}
+    if: ${{ github.event_name != 'schedule' || (github.repository_owner == 'signalapp' && endsWith(github.repository, '-private')) }}
+    timeout-minutes: 45
+
+    strategy:
+      matrix:
+        os: [windows-latest-4-cores, macos-15-xlarge]
+
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        submodules: recursive
+
+    - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
+
+    # install nasm compiler for boring
+    - name: Install nasm
+      if: startsWith(matrix.os, 'windows')
+      run: choco install nasm
+      shell: cmd
+
+    - run: choco install protoc
+      if: startsWith(matrix.os, 'windows-')
+
+    - run: brew install protobuf
+      if: startsWith(matrix.os, 'macos-')
+
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      with:
+        node-version-file: '.nvmrc'
+
+    - run: npm install -g pnpm
+
+    - run: pnpm ci
+      working-directory: node
+
+    - run: pnpm run build
+      working-directory: node
+
+    - run: pnpm run tsc
+      working-directory: node
+
+    - run: pnpm run test
+      working-directory: node
+
   node-windows-arm64:
     name: Node (Windows ARM64 cross-compile)
-    runs-on: windows-latest
+    runs-on: windows-latest-4-cores
     if: ${{ github.event_name != 'schedule' || (github.repository_owner == 'signalapp' && endsWith(github.repository, '-private')) }}
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal --target aarch64-pc-windows-msvc
@@ -351,31 +407,31 @@ jobs:
 
     - run: choco install protoc
 
-    - name: Get Node version from .nvmrc
-      id: get-nvm-version
-      shell: bash
-      run: echo "node-version=$(cat .nvmrc)" >> "$GITHUB_OUTPUT"
-    - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
       with:
         node-version-file: '.nvmrc'
+
     - name: Build for arm64
-      run: npm run build -- --arch arm64 --copy-to-prebuilds
+      # Use plain old npm to run this script to avoid having to install pnpm.
+      # (But we still want to run through npm to set env vars appropriately instead of calling build_node_bridge.py directly.)
+      run: npm run build -- --arch arm64
       working-directory: node
 
-  swift-cocoapod:
-    name: Swift CocoaPod (all architectures)
+  swift-ios:
+    name: Swift iOS
     runs-on: ${{ inputs.ios_runner || 'macos-15-xlarge' }}
     if: ${{ github.event_name != 'schedule' || (github.repository_owner == 'signalapp' && endsWith(github.repository, '-private')) }}
     timeout-minutes: 45
 
-    # Uncomment this to select a specific version of Xcode to build and test with. Check the runner
+    # Selects a specific version of Xcode to build and test with. Check the runner
     # image (in https://github.com/actions/runner-images/) to see which ones are available. You can
     # also set this on specific steps if necessary.
-    # env:
-    #   DEVELOPER_DIR: /Applications/Xcode_16.2.app
+    env:
+      # For Swift 6.2. Can be commented out again when the default runner moves to macos-26.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app
 
     steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: recursive
       - name: Enable KT skip flag
@@ -386,102 +442,78 @@ jobs:
 
       - run: brew install protobuf
 
+      # We run this for the non-hermetic tests; it's otherwise the same as regular CI.
+      - name: Build and test on an iOS simulator
+        run: swift/run_ios_tests.sh
+
       - name: Build for aarch64-apple-ios
         run: swift/build_ffi.sh --release
         env:
           CARGO_BUILD_TARGET: aarch64-apple-ios
 
-      # Build the simulator architectures for `pod lib lint` below.
       - name: Build for x86_64-apple-ios
         run: swift/build_ffi.sh --release
         env:
           CARGO_BUILD_TARGET: x86_64-apple-ios
 
-      - name: Build for aarch64-apple-ios-sim
-        run: swift/build_ffi.sh --release
+      - run: swift/build_xcframework.py
+
+      # Make sure we can build for device, just for completeness. This uses its own derived data so
+      # Xcode doesn't reuse the simulator-only XCFramework from the test run above.
+      - name: Build tests for device
+        run: xcodebuild build-for-testing -scheme LibSignalClient -destination 'generic/platform=iOS' -derivedDataPath target/xcode-device CODE_SIGNING_ALLOWED=NO
         env:
-          CARGO_BUILD_TARGET: aarch64-apple-ios-sim
-
-      # We run this for the non-hermetic tests; it's otherwise the same as regular CI.
-      - name: Run pod lint
-        run: pod lib lint --verbose --platforms=ios
-
-      # Make sure we can build for device, just for completeness.
-      - name: Set up testing workspace
-        run: pod install
-        working-directory: swift/cocoapods-testing
-
-      - name: Manually build for device
-        run: xcodebuild -scheme LibSignalClient -sdk iphoneos build-for-testing
-        working-directory: swift/cocoapods-testing
+          LIBSIGNAL_FFI_XCFRAMEWORK: target/LibSignalFfi.xcframework
 
       - name: Build in Release for device as well
-        run: xcodebuild -scheme LibSignalClient -sdk iphoneos -configuration Release
-        working-directory: swift/cocoapods-testing
+        run: xcodebuild build -scheme LibSignalClient -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO
 
   rust-stable-testing:
-    name: Rust tests (using latest stable)
+    name: Rust tests (using pinned stable)
     runs-on: ubuntu-latest-4-cores
     if: ${{ github.event_name != 'schedule' || (github.repository_owner == 'signalapp' && endsWith(github.repository, '-private')) }}
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
     - name: Enable KT skip flag
       if: ${{ github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.ignore_kt_tests == true) }}
       run: echo "LIBSIGNAL_TESTING_IGNORE_KT_TESTS=true" >> "$GITHUB_ENV"
 
-    - run: sudo apt-get update && sudo apt-get install gcc-multilib g++-multilib protobuf-compiler
+    - run: sudo apt-get install -U gcc-multilib g++-multilib protobuf-compiler
 
-    - run: rustup +stable target add i686-unknown-linux-gnu
+    - run: rustup target add i686-unknown-linux-gnu
 
-    - run: cargo +stable install cargo-audit
+    - name: Fetch all deps before the hermetic test
+      run: cargo fetch --verbose
 
-    - run: cargo +stable audit -D warnings
-
-    - name: Run tests
-      run: cargo +stable test --workspace --all-features --verbose --no-fail-fast -- --include-ignored
-      env:
-        RUST_LOG: debug
+    - name: Fetch all node deps before the hermetic test
+      run: npm ci
+      working-directory: rust/bridge/node/futures/tests/node-tests/
 
     - name: Run hermetic tests without network access
       run: |
         TEST_CMD='unset LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS LIBSIGNAL_TESTING_CDSI_ENCLAVE_SECRET LIBSIGNAL_TESTING_SVRB_ENCLAVE_SECRET && \
-                  cargo +stable test --workspace --all-features --verbose --no-fail-fast -- --include-ignored'
+                  cargo test --workspace --all-features --verbose --no-fail-fast -- --include-ignored'
         ./bin/run_with_network_isolation.sh "${TEST_CMD}"
       env:
         RUST_LOG: debug
 
-    - name: Test run benches
-      # Run with a match-all regex to select all the benchmarks, which (confusingly) causes other tests to be skipped.
-      run: cargo +stable test --workspace --benches --all-features --no-fail-fast --verbose '.*'
-      env:
-        RUST_LOG: debug
-
-    - name: Build bins and examples
-      run: cargo +stable build --workspace  --bins --examples --all-features --verbose --keep-going
-
     - name: Run libsignal-net smoke tests
-      run: cargo +stable run --example chat_smoke_test -p libsignal-net --features="test-util" -- --try-all-routes staging
-      env:
-        RUST_LOG: debug
-
-    - name: Run tests (32-bit)
-      # Exclude signal-neon-futures because those tests run Node
-      run: cargo +stable test --workspace --all-features --verbose --target i686-unknown-linux-gnu --exclude signal-neon-futures --no-fail-fast -- --include-ignored
+      run: cargo run --example chat_smoke_test -p libsignal-net --features="test-util" -- --try-all-routes staging
       env:
         RUST_LOG: debug
 
     - name: Run libsignal-protocol cross-version tests
-      run: cargo +stable test --no-fail-fast
+      run: cargo test --no-fail-fast
       working-directory: rust/protocol/cross-version-testing
       env:
         RUST_LOG: debug
 
     - name: Run libsignal-protocol cross-version tests (32-bit)
-      run: cargo +stable test --target i686-unknown-linux-gnu --no-fail-fast
+      run: cargo test --target i686-unknown-linux-gnu --no-fail-fast
       working-directory: rust/protocol/cross-version-testing
       env:
         RUST_LOG: debug
@@ -501,16 +533,18 @@ jobs:
       FUZZ_JOBS: 4 # because this is a "4-cores" runner
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
-    - run: sudo apt-get update && sudo apt-get install protobuf-compiler
+    - run: sudo apt-get install -U protobuf-compiler
+
+    - run: cp .nightly-rust-version rust-toolchain
 
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
 
     - name: Cache cargo-fuzz
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+      uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
       with:
         path: local-tools
         key: ${{ runner.os }}-fuzzing-local-tools-${{ env.CARGO_FUZZ_VERSION }}
@@ -528,10 +562,13 @@ jobs:
     - run: cargo fuzz build sealed_sender_v2 && cargo fuzz run sealed_sender_v2 -j${{ env.FUZZ_JOBS }} -- -max_total_time=${{ env.FUZZ_TIME_SECONDS }}
       working-directory: rust/protocol
 
+    - run: cargo fuzz build session_management && cargo fuzz run session_management -j${{ env.FUZZ_JOBS }} -- -max_total_time=${{ env.FUZZ_TIME_SECONDS }}
+      working-directory: rust/protocol
+
     - run: cargo fuzz build dcap && cargo fuzz run dcap -j${{ env.FUZZ_JOBS }} -- -max_total_time=${{ env.FUZZ_TIME_SECONDS }}
       working-directory: rust/attest
 
-    - uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+    - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       if: failure()
       with:
         name: fuzzing-artifacts-${{ github.sha }}
@@ -539,12 +576,24 @@ jobs:
 
     # This isn't fuzzing, but we have to do it with a nightly compiler, so we're going to tack it on to this job.
     - name: Build everything with no lockfile and -Zdirect-minimal-versions
-      run: mkdir minimal-versions && bin/without_building_boring.sh cargo check --workspace --all-targets --all-features --verbose --keep-going -Zdirect-minimal-versions -Zunstable-options --lockfile-path minimal-versions/Cargo.lock
+      run: mkdir minimal-versions && env CARGO_RESOLVER_LOCKFILE_PATH=minimal-versions/Cargo.lock bin/without_building_boring.sh cargo check --workspace --all-targets --all-features --verbose --keep-going -Zdirect-minimal-versions -Zlockfile-path
 
-  report_failures:
+  report-failures:
     name: Report Failures
     runs-on: ubuntu-latest
-    needs: [java-docker, java-reproducibility, android-emulator-tests, aarch64, node-docker, node-reproducibility, node-windows-arm64, swift-cocoapod, rust-stable-testing, rust-fuzzing]
+    needs:
+    - java-docker
+    - java-reproducibility
+    - java-extra-bridging-checks
+    - android-emulator-tests
+    - aarch64
+    - node
+    - node-docker
+    - node-reproducibility
+    - node-windows-arm64
+    - swift-ios
+    - rust-stable-testing
+    - rust-fuzzing
     if: ${{ failure() && github.event_name == 'schedule' }}
 
     permissions:
@@ -553,7 +602,7 @@ jobs:
       contents: write
 
     steps:
-    - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+    - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       with:
         script: |
           github.rest.repos.createCommitComment({

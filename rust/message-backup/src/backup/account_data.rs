@@ -30,7 +30,10 @@ use crate::proto::backup as proto;
     M::Value<Option<IapSubscriberData>>: PartialEq,
     AccountSettings<M>: PartialEq,
     M::Value<Option<AndroidSpecificSettings>>: PartialEq,
+    M::Value<Option<IosSpecificSettings>>: PartialEq,
+    M::Value<Option<Vec<u8>>>: PartialEq
 ))]
+#[serde_as]
 pub struct AccountData<M: Method + ReferencedTypes> {
     #[serde(
         with = "hex",
@@ -46,6 +49,7 @@ pub struct AccountData<M: Method + ReferencedTypes> {
     pub backup_subscription: M::Value<Option<IapSubscriberData>>,
     pub svr_pin: M::Value<String>,
     pub android_specific_settings: M::Value<Option<AndroidSpecificSettings>>,
+    pub ios_specific_settings: M::Value<Option<IosSpecificSettings>>,
     pub bio_text: M::Value<String>,
     pub bio_emoji: M::Value<String>,
 }
@@ -114,6 +118,7 @@ pub enum IapSubscriptionId {
     M::Value<Option<Duration>>: PartialEq,
     M::Value<AppTheme>: PartialEq,
     M::Value<CallsUseLessDataSetting>: PartialEq,
+    M::Value<UnreadBadgeType>: PartialEq,
 ))]
 pub struct AccountSettings<M: Method + ReferencedTypes> {
     pub phone_number_sharing: M::Value<PhoneSharing>,
@@ -144,6 +149,16 @@ pub struct AccountSettings<M: Method + ReferencedTypes> {
     pub app_theme: M::Value<AppTheme>,
     pub calls_use_less_data_setting: M::Value<CallsUseLessDataSetting>,
     pub allow_sealed_sender_from_anyone: M::Value<bool>,
+    pub allow_automatic_key_verification: M::Value<bool>,
+    pub has_seen_admin_delete_education_dialog: M::Value<bool>,
+    pub unread_badge_type: M::Value<UnreadBadgeType>,
+    pub include_muted_chats_in_badge: M::Value<Option<bool>>,
+    pub reaction_notifications: M::Value<Option<bool>>,
+    pub notify_for_calls_if_muted: M::Value<Option<bool>>,
+    pub notify_for_mentions_if_muted: M::Value<Option<bool>>,
+    pub notify_for_replies_if_muted: M::Value<Option<bool>>,
+    pub show_unread_reminders: M::Value<Option<bool>>,
+    pub notify_when_contact_joins: M::Value<Option<bool>>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize)]
@@ -170,6 +185,12 @@ pub struct AndroidSpecificSettings {
     pub use_system_emoji: bool,
     pub screenshot_security: bool,
     pub navigation_bar_size: NavigationBarSize,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct IosSpecificSettings {
+    pub is_system_call_log_enabled: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize)]
@@ -201,6 +222,12 @@ pub enum CallsUseLessDataSetting {
     Never,
     MobileDataOnly,
     WifiAndMobileData,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize)]
+pub enum UnreadBadgeType {
+    UnreadMessages,
+    UnreadChats,
 }
 
 #[derive(Debug, displaydoc::Display, thiserror::Error)]
@@ -242,6 +269,8 @@ pub enum AccountDataError {
     UnknownAppTheme,
     /// calls use less data setting is UNKNOWN
     UnknownCallsUseLessDataSetting,
+    /// unread badge type is UNKNOWN
+    UnknownUnreadBadgeType,
 }
 
 #[derive(Debug, displaydoc::Display, thiserror::Error)]
@@ -272,6 +301,7 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             backupsSubscriberData,
             svrPin,
             androidSpecificSettings,
+            iosSpecificSettings,
             bioText,
             bioEmoji,
             special_fields: _,
@@ -312,6 +342,10 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             .map(AndroidSpecificSettings::try_from)
             .transpose()?;
 
+        let ios_specific_settings = iosSpecificSettings
+            .into_option()
+            .map(IosSpecificSettings::from);
+
         Ok(AccountData {
             profile_key: M::value(profile_key),
             username: M::value(username),
@@ -323,6 +357,7 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             backup_subscription: M::value(backup_subscription),
             svr_pin: M::value(svrPin),
             android_specific_settings: M::value(android_specific_settings),
+            ios_specific_settings: M::value(ios_specific_settings),
             bio_text: M::value(bioText),
             bio_emoji: M::value(bioEmoji),
         })
@@ -465,6 +500,16 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             appTheme,
             callsUseLessDataSetting,
             allowSealedSenderFromAnyone,
+            allowAutomaticKeyVerification,
+            hasSeenAdminDeleteEducationDialog,
+            unreadBadgeType,
+            includeMutedChatsInBadge,
+            reactionNotifications,
+            notifyForCallsIfMuted,
+            notifyForMentionsIfMuted,
+            notifyForRepliesIfMuted,
+            showUnreadReminders,
+            notifyWhenContactJoins,
             special_fields: _,
         } = self;
 
@@ -536,6 +581,17 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             CallDataProto::WIFI_AND_MOBILE_DATA => CallsUseLessDataSetting::WifiAndMobileData,
         };
 
+        use proto::account_data::account_settings::UnreadBadgeType as UnreadBadgeTypeProto;
+        let unread_badge_type = match unreadBadgeType.enum_value_or_default() {
+            UnreadBadgeTypeProto::UNKNOWN_BADGE_TYPE => {
+                // TODO: replace with an error when clients implement it
+                // return Err(AccountDataError::UnknownUnreadBadgeType);
+                UnreadBadgeType::UnreadMessages
+            }
+            UnreadBadgeTypeProto::UNREAD_MESSAGES => UnreadBadgeType::UnreadMessages,
+            UnreadBadgeTypeProto::UNREAD_CHATS => UnreadBadgeType::UnreadChats,
+        };
+
         Ok(AccountSettings {
             phone_number_sharing: M::value(phone_number_sharing),
             default_chat_style: M::value(default_chat_style),
@@ -565,6 +621,16 @@ impl<M: Method + ReferencedTypes, C: ReportUnusualTimestamp> TryIntoWith<Account
             app_theme: M::value(app_theme),
             calls_use_less_data_setting: M::value(calls_use_less_data_setting),
             allow_sealed_sender_from_anyone: M::value(allowSealedSenderFromAnyone),
+            allow_automatic_key_verification: M::value(allowAutomaticKeyVerification),
+            has_seen_admin_delete_education_dialog: M::value(hasSeenAdminDeleteEducationDialog),
+            unread_badge_type: M::value(unread_badge_type),
+            include_muted_chats_in_badge: M::value(includeMutedChatsInBadge),
+            reaction_notifications: M::value(reactionNotifications),
+            notify_for_calls_if_muted: M::value(notifyForCallsIfMuted),
+            notify_for_mentions_if_muted: M::value(notifyForMentionsIfMuted),
+            notify_for_replies_if_muted: M::value(notifyForRepliesIfMuted),
+            show_unread_reminders: M::value(showUnreadReminders),
+            notify_when_contact_joins: M::value(notifyWhenContactJoins),
         })
     }
 }
@@ -637,6 +703,18 @@ impl TryFrom<proto::account_data::AndroidSpecificSettings> for AndroidSpecificSe
     }
 }
 
+impl From<proto::account_data::IOSSpecificSettings> for IosSpecificSettings {
+    fn from(value: proto::account_data::IOSSpecificSettings) -> Self {
+        let proto::account_data::IOSSpecificSettings {
+            isSystemCallLogEnabled,
+            special_fields: _,
+        } = value;
+        Self {
+            is_system_call_log_enabled: isSystemCallLogEnabled,
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::sync::{Arc, LazyLock};
@@ -671,6 +749,7 @@ mod test {
                     ..Default::default()
                 }).into(),
                 androidSpecificSettings: Some(proto::account_data::AndroidSpecificSettings::test_data()).into(),
+                iosSpecificSettings: Some(proto::account_data::IOSSpecificSettings::test_data()).into(),
                 ..Default::default()
             }
         }
@@ -700,6 +779,8 @@ mod test {
                 appTheme: proto::account_data::AppTheme::SYSTEM.into(),
                 callsUseLessDataSetting:
                     proto::account_data::CallsUseLessDataSetting::MOBILE_DATA_ONLY.into(),
+                unreadBadgeType:
+                    proto::account_data::account_settings::UnreadBadgeType::UNREAD_MESSAGES.into(),
                 ..Default::default()
             }
         }
@@ -743,6 +824,21 @@ mod test {
             proto::account_data::AndroidSpecificSettings::test_data()
                 .try_into()
                 .expect("valid data")
+        }
+    }
+
+    impl proto::account_data::IOSSpecificSettings {
+        fn test_data() -> Self {
+            Self {
+                isSystemCallLogEnabled: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    impl IosSpecificSettings {
+        pub(crate) fn from_proto_test_data() -> Self {
+            proto::account_data::IOSSpecificSettings::test_data().into()
         }
     }
 
@@ -826,6 +922,16 @@ mod test {
                     app_theme: AppTheme::System,
                     calls_use_less_data_setting: CallsUseLessDataSetting::MobileDataOnly,
                     allow_sealed_sender_from_anyone: false,
+                    allow_automatic_key_verification: false,
+                    has_seen_admin_delete_education_dialog: false,
+                    unread_badge_type: UnreadBadgeType::UnreadMessages,
+                    include_muted_chats_in_badge: None,
+                    reaction_notifications: None,
+                    notify_for_calls_if_muted: None,
+                    notify_for_mentions_if_muted: None,
+                    notify_for_replies_if_muted: None,
+                    show_unread_reminders: None,
+                    notify_when_contact_joins: None,
                 },
                 avatar_url_path: "".to_string(),
                 backup_subscription: Some(IapSubscriberData {
@@ -835,6 +941,7 @@ mod test {
                 donation_subscription: None,
                 svr_pin: "".to_string(),
                 android_specific_settings: Some(AndroidSpecificSettings::from_proto_test_data()),
+                ios_specific_settings: Some(IosSpecificSettings::from_proto_test_data()),
                 bio_text: "".to_string(),
                 bio_emoji: "".to_string(),
             }
@@ -949,11 +1056,54 @@ mod test {
     )]
     #[test_case(
         |x| {
+            x.accountSettings.as_mut().unwrap().unreadBadgeType =
+                proto::account_data::account_settings::UnreadBadgeType::UNREAD_CHATS.into();
+        } =>
+        Ok(());
+        "unread_badge_type_unread_chats"
+    )]
+    #[test_case(
+        |x| {
+            x.accountSettings.as_mut().unwrap().unreadBadgeType = Default::default();
+        } =>
+        Ok(());
+        "unknown_unread_badge_type"
+    )]
+    #[test_case(
+        |x| {
             x.accountSettings.as_mut().unwrap().backupTier = Some(BackupLevel::Free.into());
             x.backupsSubscriberData = None.into();
         } =>
         Ok(());
         "optimize_storage_false_with_free_tier"
+    )]
+    #[test_case(
+        |x| {
+            x.iosSpecificSettings = None.into();
+        } =>
+        Ok(());
+        "ios_specific_settings_not_set"
+    )]
+    #[test_case(
+        |x| {
+            x.iosSpecificSettings = Some(proto::account_data::IOSSpecificSettings::test_data()).into();
+        } =>
+        Ok(());
+        "ios_specific_settings_set"
+    )]
+    #[test_case(
+        |x| {
+            x.androidSpecificSettings = None.into();
+        } =>
+        Ok(());
+        "android_specific_settings_not_set"
+    )]
+    #[test_case(
+        |x| {
+            x.androidSpecificSettings = Some(proto::account_data::AndroidSpecificSettings::test_data()).into();
+        } =>
+        Ok(());
+        "android_specific_settings_set"
     )]
     fn with(modifier: fn(&mut proto::AccountData)) -> Result<(), AccountDataError> {
         let mut data = proto::AccountData::test_data();

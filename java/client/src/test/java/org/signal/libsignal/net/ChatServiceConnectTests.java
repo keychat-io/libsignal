@@ -7,7 +7,7 @@ package org.signal.libsignal.net;
 
 import static org.junit.Assert.*;
 
-import java.util.Map;
+import java.util.Collections;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +23,9 @@ import org.signal.libsignal.util.TestLogger;
 
 public class ChatServiceConnectTests {
   private static final String USER_AGENT = "test";
+  // A syntactically valid but non-existent ACI username for testing server rejection.
+  private static final String FAKE_USERNAME = "90c979fd-eab4-4a08-b6da-69dedeab9b29.1";
+  private static final String FAKE_PASSWORD = "password";
 
   private static class Listener implements ChatConnectionListener {
     CompletableFuture<ChatServiceException> disconnectReason = new CompletableFuture<>();
@@ -60,25 +63,12 @@ public class ChatServiceConnectTests {
     final String ENABLE_TEST = TestEnvironment.get("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS");
     Assume.assumeNotNull(ENABLE_TEST);
 
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
-    final Listener listener = new Listener();
-    var chat = net.connectUnauthChat(listener).get();
-    chat.start();
-    Void disconnectFinished = chat.disconnect().get();
-
-    ChatServiceException disconnectReason = listener.disconnectReason.get();
-    assertNull(disconnectReason);
-  }
-
-  @Test
-  public void testConnectUnauthH2() throws Exception {
-    // Use the presence of the environment setting to know whether we should
-    // make network requests in our tests.
-    final String ENABLE_TEST = TestEnvironment.get("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS");
-    Assume.assumeNotNull(ENABLE_TEST);
-
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
-    net.setRemoteConfig(Map.of("useH2ForUnauthChat", "true"), Network.BuildVariant.BETA);
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
     final Listener listener = new Listener();
     var chat = net.connectUnauthChat(listener).get();
     chat.start();
@@ -95,12 +85,39 @@ public class ChatServiceConnectTests {
     final String ENABLE_TEST = TestEnvironment.get("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS");
     Assume.assumeNotNull(ENABLE_TEST);
 
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
     final Listener listener = new Listener();
     final CompletableFuture<UnauthenticatedChatConnection> connectFuture =
         net.connectUnauthChat(listener);
     assertTrue("Expected cancellation of connect in progress", connectFuture.cancel(true));
     assertThrows(CancellationException.class, () -> connectFuture.get());
+  }
+
+  @Test
+  public void testConnectAuthSmoke() throws Exception {
+    // Use the presence of the environment setting to know whether we should
+    // make network requests in our tests.
+    final String ENABLE_TEST = TestEnvironment.get("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS");
+    Assume.assumeNotNull(ENABLE_TEST);
+
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
+    final Listener listener = new Listener();
+
+    final var e =
+        assertThrows(
+            ExecutionException.class,
+            () -> net.connectAuthChat(FAKE_USERNAME, FAKE_PASSWORD, false, listener).get());
+    assertTrue(e.getCause() instanceof DeviceDeregisteredException);
   }
 
   @Test
@@ -110,7 +127,12 @@ public class ChatServiceConnectTests {
     final String ENABLE_TEST = TestEnvironment.get("LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS");
     Assume.assumeNotNull(ENABLE_TEST);
 
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
     final Listener listener = new Listener();
     net.preconnectChat().get();
 
@@ -120,7 +142,8 @@ public class ChatServiceConnectTests {
     // use preconnects.
     final var e =
         assertThrows(
-            ExecutionException.class, () -> net.connectAuthChat("", "", false, listener).get());
+            ExecutionException.class,
+            () -> net.connectAuthChat(FAKE_USERNAME, FAKE_PASSWORD, false, listener).get());
     assertTrue(e.getCause() instanceof DeviceDeregisteredException);
   }
 
@@ -128,7 +151,12 @@ public class ChatServiceConnectTests {
   public void testConnectUnauthThroughProxy() throws Exception {
     final String PROXY_SERVER = getProxyServer();
 
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
     final String[] proxyComponents = PROXY_SERVER.split(":");
     switch (proxyComponents.length) {
       case 1:
@@ -159,7 +187,12 @@ public class ChatServiceConnectTests {
   public void testConnectUnauthThroughProxyByParts() throws Exception {
     final String PROXY_SERVER = getProxyServer();
 
-    final Network net = new Network(Network.Environment.STAGING, USER_AGENT);
+    final Network net =
+        new Network(
+            Network.Environment.STAGING,
+            USER_AGENT,
+            Collections.emptyMap(),
+            Network.BuildVariant.PRODUCTION);
 
     String host;
     Integer port;

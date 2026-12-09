@@ -18,7 +18,9 @@ use http::HeaderName;
 use http::uri::PathAndQuery;
 use libsignal_net::auth::Auth;
 use libsignal_net::connect_state::{ConnectState, ConnectionResources, SUGGESTED_CONNECT_CONFIG};
-use libsignal_net::enclave::{EnclaveKind, EndpointParams, MrEnclave, NewHandshake, SvrSgx};
+use libsignal_net::enclave::{
+    AnyEnclaveEndpoint as _, EnclaveKind, EndpointParams, MrEnclave, NewHandshake, SvrSgx,
+};
 use libsignal_net::svr::SvrConnection;
 use libsignal_net_infra::EnableDomainFronting;
 use libsignal_net_infra::dns::DnsResolver;
@@ -83,9 +85,9 @@ async fn main() {
     let auth = Auth { username, password };
 
     let env = if prod {
-        libsignal_net::env::PROD.svr2
+        libsignal_net::env::PROD.svr2.current
     } else {
-        libsignal_net::env::STAGING.svr2
+        libsignal_net::env::STAGING.svr2.current
     };
 
     let resolver = DnsResolver::new(&no_network_change_events());
@@ -107,6 +109,7 @@ async fn main() {
 
     let _connection = SvrConnection::connect(
         connection_resources,
+        env.domain_config.connect.service,
         DirectOrProxyProvider::direct(env.enclave_websocket_provider(EnableDomainFronting::No)),
         env.ws_config,
         &params,

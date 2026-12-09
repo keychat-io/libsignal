@@ -34,7 +34,8 @@ fn test_backup_auth_request_response() {
 
     // server generated materials; issuance request -> issuance response
     let server_secret_params =
-        zkgroup::generic_server_params::GenericServerSecretParams::generate(randomness1);
+        zkgroup::generic_server_params::GenericServerSecretParamsLegacy::generate(randomness1)
+            .into();
     let blinded_credential = request.issue(
         redemption_time,
         backup_level,
@@ -46,7 +47,12 @@ fn test_backup_auth_request_response() {
     // client generated materials; issuance response -> redemption request
     let server_public_params = server_secret_params.get_public_params();
     let credential = request_context
-        .receive(blinded_credential, &server_public_params, redemption_time)
+        .receive(
+            blinded_credential,
+            &server_public_params,
+            redemption_time,
+            credential_type,
+        )
         .expect("credential should be valid");
 
     assert_eq!(credential.backup_level(), backup_level);

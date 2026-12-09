@@ -211,6 +211,7 @@ final class ChatConnectionTests: TestCaseBase {
     func testListenerCallbacks() async throws {
         class Listener: ChatConnectionListener {
             let queueEmpty: XCTestExpectation
+            let serverTimestampReceived: XCTestExpectation
             let alertsReceived: XCTestExpectation
             let firstMessageReceived: XCTestExpectation
             let secondMessageReceived: XCTestExpectation
@@ -218,19 +219,21 @@ final class ChatConnectionTests: TestCaseBase {
 
             var expectations: [XCTestExpectation] {
                 [
-                    self.alertsReceived, self.firstMessageReceived, self.secondMessageReceived, self.queueEmpty,
-                    self.connectionInterrupted,
+                    self.serverTimestampReceived, self.alertsReceived, self.firstMessageReceived,
+                    self.secondMessageReceived, self.queueEmpty, self.connectionInterrupted,
                 ]
             }
 
             init(
                 queueEmpty: XCTestExpectation,
+                serverTimestampReceived: XCTestExpectation,
                 alertsReceived: XCTestExpectation,
                 firstMessageReceived: XCTestExpectation,
                 secondMessageReceived: XCTestExpectation,
                 connectionInterrupted: XCTestExpectation
             ) {
                 self.queueEmpty = queueEmpty
+                self.serverTimestampReceived = serverTimestampReceived
                 self.alertsReceived = alertsReceived
                 self.firstMessageReceived = firstMessageReceived
                 self.secondMessageReceived = secondMessageReceived
@@ -264,6 +267,11 @@ final class ChatConnectionTests: TestCaseBase {
                 self.alertsReceived.fulfill()
             }
 
+            func chatConnection(_ chat: AuthenticatedChatConnection, reportedServerTimestamp timestamp: UInt64) {
+                XCTAssertEqual(timestamp, 500)  // This value is hardcoded in fake.rs.
+                self.serverTimestampReceived.fulfill()
+            }
+
             func connectionWasInterrupted(_: AuthenticatedChatConnection, error: Error?) {
                 XCTAssertNotNil(error)
                 self.connectionInterrupted.fulfill()
@@ -273,6 +281,7 @@ final class ChatConnectionTests: TestCaseBase {
         let tokioAsyncContext = TokioAsyncContext()
         let listener = Listener(
             queueEmpty: expectation(description: "queue empty"),
+            serverTimestampReceived: expectation(description: "server timestamp received"),
             alertsReceived: expectation(description: "alerts received"),
             firstMessageReceived: expectation(description: "first message received"),
             secondMessageReceived: expectation(description: "second message received"),
@@ -571,25 +580,6 @@ final class ChatConnectionTests: TestCaseBase {
         await self.fulfillment(of: [listener.expectation], timeout: 2)
     }
 
-    func testConnectUnauthH2() async throws {
-        // Use the presence of the environment setting to know whether we should make network requests in our tests.
-        guard ProcessInfo.processInfo.environment["LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS"] != nil else {
-            throw XCTSkip()
-        }
-
-        let net = Net(env: .staging, userAgent: Self.userAgent, buildVariant: .production)
-        net.setRemoteConfig(["useH2ForUnauthChat": "true"], buildVariant: .beta)
-        let chat = try await net.connectUnauthenticatedChat(languages: ["en"])
-        _ = chat.info()
-        let listener = ExpectDisconnectListener(expectation(description: "disconnect"))
-        chat.start(listener: listener)
-
-        // Just make sure we can connect.
-        try await chat.disconnect()
-
-        await self.fulfillment(of: [listener.expectation], timeout: 2)
-    }
-
     func testPreconnectAuth() async throws {
         // Use the presence of the environment setting to know whether we should make network requests in our tests.
         guard ProcessInfo.processInfo.environment["LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS"] != nil else {
@@ -603,7 +593,12 @@ final class ChatConnectionTests: TestCaseBase {
             // you can check the log lines for: "[authenticated] using preconnection".
             // We have to use an authenticated connection because that's the only one that's allowed to
             // use preconnects.
-            _ = try await net.connectAuthenticatedChat(username: "", password: "", receiveStories: false)
+            // Use a syntactically valid but non-existent ACI so the server rejects the credentials.
+            _ = try await net.connectAuthenticatedChat(
+                username: "90c979fd-eab4-4a08-b6da-69dedeab9b29.1",
+                password: "password",
+                receiveStories: false
+            )
             XCTFail("should not have managed to authenticate")
         } catch SignalError.deviceDeregistered(_:) {
             // expected error, okay

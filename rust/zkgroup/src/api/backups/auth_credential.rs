@@ -9,13 +9,14 @@
 //! - a backup-id (a 16-byte value deterministically derived from the client's account entropy pool, blinded at issuance, revealed for verification)
 //! - a timestamp, truncated to day granularity (chosen by the chat server at issuance, passed publicly to the verifying server)
 //! - a receipt level (chosen by the chat server at issuance, passed publicly to the verifying server)
+//! - a credential type, e.g. 'messages', or 'media' (checked by the client at issuance, passed publicly to the verifying server)
 //!
 //! The BackupAuthCredentialPresentation includes the public backup-id in the clear for verification
 //!
 //! The BackupAuthCredential has the additional constraint that it should be deterministically reproducible. Rather than a randomly
 //! seeded blinding key pair, the key pair is derived from, you guessed it, the client's AEP.
 
-use curve25519_dalek_signal::ristretto::RistrettoPoint;
+use curve25519_dalek::ristretto::RistrettoPoint;
 use partial_default::PartialDefault;
 use poksho::ShoApi;
 use serde::{Deserialize, Serialize};
@@ -166,17 +167,31 @@ impl BackupAuthCredentialRequest {
         params: &GenericServerSecretParams,
         randomness: RandomnessBytes,
     ) -> BackupAuthCredentialResponse {
+        // The format change between V0 and V1 doesn't affect BackupAuthCredentials, so we allow
+        // issuing with whatever credentials are provided.
+        let issue_credential: &dyn Fn(
+            zkcredential::issuance::blind::BlindedIssuanceProofBuilder,
+        ) -> _ = match params {
+            GenericServerSecretParams::V0(params) => {
+                &|builder| builder.issue(&params.credential_key, &self.public_key, randomness)
+            }
+            GenericServerSecretParams::V1(params) => {
+                &|builder| builder.issue(&params.credential_key, &self.public_key, randomness)
+            }
+        };
+
+        let builder = zkcredential::issuance::IssuanceProofBuilder::new(CREDENTIAL_LABEL)
+            .add_public_attribute(&redemption_time)
+            .add_public_attribute(&u64::from(backup_level))
+            .add_public_attribute(&u64::from(credential_type))
+            .add_blinded_revealed_attribute(&self.blinded_backup_id);
+
         BackupAuthCredentialResponse {
             reserved: Default::default(),
             redemption_time,
             backup_level,
             credential_type,
-            blinded_credential: zkcredential::issuance::IssuanceProofBuilder::new(CREDENTIAL_LABEL)
-                .add_public_attribute(&redemption_time)
-                .add_public_attribute(&u64::from(backup_level))
-                .add_public_attribute(&u64::from(credential_type))
-                .add_blinded_revealed_attribute(&self.blinded_backup_id)
-                .issue(&params.credential_key, &self.public_key, randomness),
+            blinded_credential: issue_credential(builder),
         }
     }
 }
@@ -199,9 +214,17 @@ impl BackupAuthCredentialRequestContext {
         response: BackupAuthCredentialResponse,
         params: &GenericServerPublicParams,
         expected_redemption_time: Timestamp,
+        expected_credential_type: BackupCredentialType,
     ) -> Result<BackupAuthCredential, ZkGroupVerificationFailure> {
+        // The format change between V0 and V1 doesn't affect BackupAuthCredentials.
+        let credential_key = match params {
+            GenericServerPublicParams::V0(params) => &params.credential_key,
+            GenericServerPublicParams::V1(params) => &params.credential_key,
+        };
+
         if response.redemption_time != expected_redemption_time
             || !response.redemption_time.is_day_aligned()
+            || response.credential_type != expected_credential_type
         {
             return Err(ZkGroupVerificationFailure);
         }
@@ -216,11 +239,7 @@ impl BackupAuthCredentialRequestContext {
                 .add_public_attribute(&u64::from(response.backup_level))
                 .add_public_attribute(&u64::from(response.credential_type))
                 .add_blinded_revealed_attribute(&self.blinded_backup_id)
-                .verify(
-                    &params.credential_key,
-                    &self.key_pair,
-                    response.blinded_credential,
-                )
+                .verify(credential_key, &self.key_pair, response.blinded_credential)
                 .map_err(|_| ZkGroupVerificationFailure)?,
             backup_id: self.backup_id,
         })
@@ -243,6 +262,12 @@ impl BackupAuthCredential {
         server_params: &GenericServerPublicParams,
         randomness: RandomnessBytes,
     ) -> BackupAuthCredentialPresentation {
+        // The format change between V0 and V1 doesn't affect BackupAuthCredentials.
+        let credential_key = match server_params {
+            GenericServerPublicParams::V0(params) => &params.credential_key,
+            GenericServerPublicParams::V1(params) => &params.credential_key,
+        };
+
         BackupAuthCredentialPresentation {
             version: Default::default(),
             redemption_time: self.redemption_time,
@@ -251,7 +276,11 @@ impl BackupAuthCredential {
             backup_id: self.backup_id,
             proof: zkcredential::presentation::PresentationProofBuilder::new(CREDENTIAL_LABEL)
                 .add_revealed_attribute(&BackupIdPoint::new(&self.backup_id))
-                .present(&server_params.credential_key, &self.credential, randomness),
+                .present::<zkcredential::credentials::StandardMode>(
+                    credential_key,
+                    &self.credential,
+                    randomness,
+                ),
         }
     }
 
@@ -284,18 +313,30 @@ impl BackupAuthCredentialPresentation {
         current_time: Timestamp,
         server_params: &GenericServerSecretParams,
     ) -> Result<(), ZkGroupVerificationFailure> {
+        // The format change between V0 and V1 doesn't affect BackupAuthCredentials.
+        let verify_proof: &dyn Fn(zkcredential::presentation::PresentationProofVerifier) -> _ =
+            match server_params {
+                GenericServerSecretParams::V0(params) => {
+                    &|builder| builder.verify(&params.credential_key, &self.proof)
+                }
+                GenericServerSecretParams::V1(params) => {
+                    &|builder| builder.verify(&params.credential_key, &self.proof)
+                }
+            };
+
         crate::ServerSecretParams::check_auth_credential_redemption_time(
             self.redemption_time,
             current_time,
         )?;
 
-        zkcredential::presentation::PresentationProofVerifier::new(CREDENTIAL_LABEL)
-            .add_public_attribute(&self.redemption_time)
-            .add_public_attribute(&u64::from(self.backup_level))
-            .add_public_attribute(&u64::from(self.credential_type))
-            .add_revealed_attribute(&BackupIdPoint::new(&self.backup_id))
-            .verify(&server_params.credential_key, &self.proof)
-            .map_err(|_| ZkGroupVerificationFailure)
+        verify_proof(
+            zkcredential::presentation::PresentationProofVerifier::new(CREDENTIAL_LABEL)
+                .add_public_attribute(&self.redemption_time)
+                .add_public_attribute(&u64::from(self.backup_level))
+                .add_public_attribute(&u64::from(self.credential_type))
+                .add_revealed_attribute(&BackupIdPoint::new(&self.backup_id)),
+        )
+        .map_err(|_| ZkGroupVerificationFailure)
     }
 
     pub fn backup_level(&self) -> BackupLevel {
@@ -314,8 +355,12 @@ impl BackupAuthCredentialPresentation {
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
+    use test_case::test_case;
 
     use super::*;
+    use crate::generic_server_params::{
+        GenericServerSecretParamsLegacy, GenericServerSecretParamsStandard,
+    };
     use crate::{RANDOMNESS_LEN, RandomnessBytes, SECONDS_PER_DAY, Timestamp, common};
 
     const DAY_ALIGNED_TIMESTAMP: Timestamp = Timestamp::from_epoch_seconds(1681344000); // 2023-04-13 00:00:00 UTC
@@ -326,10 +371,13 @@ mod tests {
     const PRESENT_RAND: RandomnessBytes = [0xA2; RANDOMNESS_LEN];
 
     fn server_secret_params() -> GenericServerSecretParams {
-        GenericServerSecretParams::generate(SERVER_SECRET_RAND)
+        GenericServerSecretParamsLegacy::generate(SERVER_SECRET_RAND).into()
     }
 
-    fn generate_credential(redemption_time: Timestamp) -> BackupAuthCredential {
+    fn generate_credential(
+        params: &GenericServerSecretParams,
+        redemption_time: Timestamp,
+    ) -> BackupAuthCredential {
         // client generated materials; issuance request
         let request_context = BackupAuthCredentialRequestContext::new(&KEY, ACI.into());
         let request = request_context.get_request();
@@ -339,44 +387,54 @@ mod tests {
             redemption_time,
             BackupLevel::Free,
             BackupCredentialType::Messages,
-            &server_secret_params(),
+            params,
             ISSUE_RAND,
         );
 
         // client generated materials; issuance response -> redemption request
-        let server_public_params = server_secret_params().get_public_params();
+        let server_public_params = params.get_public_params();
         request_context
-            .receive(blinded_credential, &server_public_params, redemption_time)
+            .receive(
+                blinded_credential,
+                &server_public_params,
+                redemption_time,
+                BackupCredentialType::Messages,
+            )
             .expect("credential should be valid")
     }
 
-    #[test]
-    fn test_server_verify_expiration() {
-        let credential = generate_credential(DAY_ALIGNED_TIMESTAMP);
+    #[test_case(GenericServerSecretParamsLegacy::generate)]
+    #[test_case(GenericServerSecretParamsStandard::generate)]
+    fn test_server_verify_expiration<T>(generate_server_params: fn([u8; RANDOMNESS_LEN]) -> T)
+    where
+        T: Into<GenericServerSecretParams>,
+    {
+        let server_secret_params = generate_server_params(SERVER_SECRET_RAND).into();
+        let credential = generate_credential(&server_secret_params, DAY_ALIGNED_TIMESTAMP);
         let presentation =
-            credential.present(&server_secret_params().get_public_params(), PRESENT_RAND);
+            credential.present(&server_secret_params.get_public_params(), PRESENT_RAND);
 
         presentation
-            .verify(DAY_ALIGNED_TIMESTAMP, &server_secret_params())
+            .verify(DAY_ALIGNED_TIMESTAMP, &server_secret_params)
             .expect("presentation should be valid");
 
         presentation
             .verify(
                 DAY_ALIGNED_TIMESTAMP.sub_seconds(SECONDS_PER_DAY + 1),
-                &server_secret_params(),
+                &server_secret_params,
             )
             .expect_err("credential should not be valid 24h before redemption time");
         presentation
             .verify(
                 DAY_ALIGNED_TIMESTAMP.add_seconds(2 * SECONDS_PER_DAY + 1),
-                &server_secret_params(),
+                &server_secret_params,
             )
             .expect_err("credential should not be valid after expiration (2 days later)");
     }
 
     #[test]
     fn test_server_verify_wrong_backup_id() {
-        let credential = generate_credential(DAY_ALIGNED_TIMESTAMP);
+        let credential = generate_credential(&server_secret_params(), DAY_ALIGNED_TIMESTAMP);
         let valid_presentation =
             credential.present(&server_secret_params().get_public_params(), PRESENT_RAND);
         let invalid_presentation = BackupAuthCredentialPresentation {
@@ -390,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_server_verify_wrong_redemption() {
-        let credential = generate_credential(DAY_ALIGNED_TIMESTAMP);
+        let credential = generate_credential(&server_secret_params(), DAY_ALIGNED_TIMESTAMP);
         let valid_presentation =
             credential.present(&server_secret_params().get_public_params(), PRESENT_RAND);
         let invalid_presentation = BackupAuthCredentialPresentation {
@@ -404,7 +462,7 @@ mod tests {
 
     #[test]
     fn test_server_verify_wrong_receipt_level() {
-        let credential = generate_credential(DAY_ALIGNED_TIMESTAMP);
+        let credential = generate_credential(&server_secret_params(), DAY_ALIGNED_TIMESTAMP);
         let valid_presentation =
             credential.present(&server_secret_params().get_public_params(), PRESENT_RAND);
         let invalid_presentation = BackupAuthCredentialPresentation {
@@ -436,6 +494,7 @@ mod tests {
                     blinded_credential,
                     &server_secret_params().get_public_params(),
                     redemption_time.add_seconds(SECONDS_PER_DAY),
+                    BackupCredentialType::Messages,
                 )
                 .is_err(),
             "client should require that timestamp matches its expectation"
@@ -461,10 +520,50 @@ mod tests {
                     blinded_credential,
                     &server_secret_params().get_public_params(),
                     redemption_time,
+                    BackupCredentialType::Messages,
                 )
                 .is_err(),
             "client should require that timestamp is on a day boundary"
         );
+    }
+
+    #[test_case(BackupCredentialType::Messages, BackupCredentialType::Media)]
+    #[test_case(BackupCredentialType::Media, BackupCredentialType::Messages)]
+    fn test_client_enforces_credential_type(
+        issued_type: BackupCredentialType,
+        expected_type: BackupCredentialType,
+    ) {
+        let redemption_time: Timestamp = DAY_ALIGNED_TIMESTAMP;
+
+        let request_context = BackupAuthCredentialRequestContext::new(&KEY, ACI.into());
+        let request = request_context.get_request();
+        let blinded_credential = request.issue(
+            redemption_time,
+            BackupLevel::Free,
+            issued_type,
+            &server_secret_params(),
+            ISSUE_RAND,
+        );
+        assert!(
+            request_context
+                .clone()
+                .receive(
+                    blinded_credential.clone(),
+                    &server_secret_params().get_public_params(),
+                    redemption_time,
+                    expected_type,
+                )
+                .is_err(),
+            "client should require that credential type matches its expectation"
+        );
+        request_context
+            .receive(
+                blinded_credential,
+                &server_secret_params().get_public_params(),
+                redemption_time,
+                issued_type,
+            )
+            .expect("credential should be valid for the issued type");
     }
 
     #[test]

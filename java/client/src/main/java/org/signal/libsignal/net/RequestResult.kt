@@ -54,6 +54,8 @@ public sealed interface RequestResult<out T, out E : BadRequestError> {
    *
    * Possible types for [networkError] include but are not limited to:
    * - [TimeoutException]: occurs when the request takes too long to complete.
+   * - [ChatServiceInactiveException]: occurs when the request is made on a closed chat
+   *   connection.
    * - [ConnectedElsewhereException]: occurs when a client connects elsewhere with
    *   same credentials before the request could complete
    * - [ConnectionInvalidatedException]: occurs when the connection to the server is
@@ -100,24 +102,42 @@ public sealed interface RequestResult<out T, out E : BadRequestError> {
     }
 }
 
+/**
+ * Classifies `this` as a [RequestResult].
+ */
 @JvmName("toRequestResultTyped")
-internal inline fun <reified E : BadRequestError> Throwable.toRequestResult(): RequestResult<Nothing, E> =
+public inline fun <reified E : BadRequestError> Throwable.toRequestResult(): RequestResult<Nothing, E> =
   when (this) {
     is E -> RequestResult.NonSuccess(this)
     else -> this.toRequestResult() as RequestResult<Nothing, Nothing>
   }
 
-internal fun Throwable.toRequestResult(): RequestResult<Nothing, Nothing> =
+/**
+ * Classifies `this` as a [RequestResult].
+ *
+ * Prefer the generic version when you have an expected [BadRequestError]; otherwise it will be
+ * classified as [RequestResult.ApplicationError].
+ */
+public fun Throwable.toRequestResult(): RequestResult<Nothing, Nothing> =
   when (this) {
     is TimeoutException -> RequestResult.RetryableNetworkError(this, null)
+
+    is ChatServiceInactiveException -> RequestResult.RetryableNetworkError(this)
+
     is ConnectedElsewhereException -> RequestResult.RetryableNetworkError(this)
+
     // ConnectionInvalidated is mapped to a network error. Only one legacy API uses its
     // specific meaning; all other APIs treat it as a generic network error.
     is ConnectionInvalidatedException -> RequestResult.RetryableNetworkError(this)
+
     is RetryLaterException -> RequestResult.RetryableNetworkError(this, duration)
+
     is TransportFailureException -> RequestResult.RetryableNetworkError(this)
+
     is ServerSideErrorException -> RequestResult.RetryableNetworkError(this)
+
     is UnexpectedResponseException -> RequestResult.ApplicationError(this)
+
     else -> RequestResult.ApplicationError(this)
   }
 
@@ -126,9 +146,9 @@ internal fun Throwable.toRequestResult(): RequestResult<Nothing, Nothing> =
  *
  * This extension function handles the case where the Future itself fails
  * (as opposed to the request returning an error result). Any exceptions
- * thrown while waiting for the Future are converted to [ApplicationError].
+ * thrown while waiting for the Future are converted to [ApplicationError][RequestResult.ApplicationError].
  *
- * @return The [RequestResult] from the Future, or [ApplicationError] if the
+ * @return The [RequestResult] from the Future, or [ApplicationError][RequestResult.ApplicationError] if the
  *         Future failed to complete normally
  */
 public fun <T, E : BadRequestError> CompletableFuture<RequestResult<T, E>>.getOrError(): RequestResult<T, E> =

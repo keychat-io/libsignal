@@ -11,6 +11,7 @@ use http::HeaderName;
 use libsignal_net::auth::Auth;
 use libsignal_net::cdsi::{CdsiConnection, LookupError, LookupRequest, LookupResponse};
 use libsignal_net::connect_state::{ConnectState, ConnectionResources, SUGGESTED_CONNECT_CONFIG};
+use libsignal_net::enclave::AnyEnclaveEndpoint as _;
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net_infra::EnableDomainFronting;
 use libsignal_net_infra::route::DirectOrProxyProvider;
@@ -96,6 +97,7 @@ async fn main() {
 
         CdsiConnection::connect_with(
             connection_resources,
+            cdsi_env.domain_config.connect.service,
             DirectOrProxyProvider::direct(
                 cdsi_env.enclave_websocket_provider(EnableDomainFronting::No),
             ),

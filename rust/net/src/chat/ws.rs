@@ -11,10 +11,11 @@ use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::str::FromStr as _;
 use std::sync::Arc;
 
 use futures_util::future::Either;
-use futures_util::{FutureExt as _, Stream, StreamExt as _, pin_mut};
+use futures_util::{FutureExt as _, Stream, StreamExt as _};
 use http::uri::PathAndQuery;
 use http::{Method, StatusCode};
 use itertools::Itertools as _;
@@ -26,7 +27,6 @@ use libsignal_net_infra::utils::future::SomeOrPending;
 pub use libsignal_net_infra::ws::connection::FinishReason;
 use libsignal_net_infra::ws::connection::Outcome;
 use libsignal_net_infra::ws::{WebSocketError, WebSocketStreamLike};
-use pin_project::pin_project;
 use prost::Message as _;
 use tokio::sync::mpsc::WeakSender;
 use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
@@ -40,11 +40,12 @@ use crate::chat::{
 };
 use crate::env::{
     ALERT_HEADER_NAME, CONNECTED_ELSEWHERE_CLOSE_CODE, CONNECTION_INVALIDATED_CLOSE_CODE,
+    TIMESTAMP_HEADER_NAME,
 };
 use crate::infra::ws::TextOrBinary;
 use crate::infra::ws::connection::{MessageEvent, NextEventError, TungsteniteSendError};
 
-/// Chat service avilable via a connected websocket.
+/// Chat service available via a connected websocket.
 ///
 /// This is backed by a [`tokio`] task that handles the actual interaction with
 /// the remote. Outgoing requests can be sent to the task via a [`mpsc::Sender`]
@@ -57,9 +58,12 @@ pub struct Chat {
     /// that [`Chat::state`] reflects the current state.
     ///
     /// This is a [`TokioMutex`] to allow lock guards to be held across await
-    /// points. If it were a regular [`Mutex`] the futures produced by methods
+    /// points. If it were a regular [`std::sync::Mutex`] the futures produced by methods
     /// on `Chat` would not be `Send`.
     state: TokioMutex<TaskState>,
+
+    /// If the connection is running over H2, additional requests can be sent via this client.
+    shared_h2_connection: Option<Http2Client<GrpcBody>>,
 }
 
 /// Instantiation-time configuration for a [`Chat`] instance.
@@ -92,6 +96,9 @@ pub struct Config {
 
 #[derive(Debug)]
 pub enum ListenerEvent {
+    /// Reports the time the server thinks it is.
+    ServerTimestamp(libsignal_protocol::Timestamp),
+
     /// Zero or more alerts were received from the server.
     ///
     /// These are more lightweight than the full requests of [`Self::ReceivedMessage`].
@@ -193,7 +200,7 @@ impl Chat {
         >,
         shared_h2_connection: Option<Http2Client<GrpcBody>>,
         network_change_event: NetworkChangeEvent,
-        mut listener: EventListener,
+        listener: EventListener,
     ) -> Self
     where
         T: WebSocketStreamLike + Send + 'static,
@@ -208,20 +215,20 @@ impl Chat {
             post_request_interface_check_timeout,
             connection_config.post_request_interface_check_timeout
         );
-
-        Self::report_alerts(connect_response_headers, &mut listener);
-
         // Enable access to tokio types like Sleep, but only for the duration of this call.
         let _enable_tokio_types = tokio_runtime.enter();
         Self::new_inner(
-            (
-                transport,
-                crate::infra::ws::Config {
-                    local_idle_timeout,
-                    remote_idle_ping_timeout: local_idle_timeout,
-                    remote_idle_disconnect_timeout: remote_idle_timeout,
-                },
-            ),
+            std::future::ready((
+                connect_response_headers,
+                (
+                    transport,
+                    crate::infra::ws::Config {
+                        local_idle_timeout,
+                        remote_idle_ping_timeout: local_idle_timeout,
+                        remote_idle_disconnect_timeout: remote_idle_timeout,
+                    },
+                ),
+            )),
             connection_config,
             shared_h2_connection,
             network_change_event,
@@ -231,33 +238,8 @@ impl Chat {
         )
     }
 
-    fn report_alerts(connect_response_headers: http::HeaderMap, listener: &mut EventListener) {
-        let alerts = connect_response_headers
-            .get_all(ALERT_HEADER_NAME)
-            .iter()
-            .flat_map(|value| {
-                value
-                    .to_str()
-                    .unwrap_or("[non-ASCII alert]")
-                    .split_terminator(',')
-                    .map(|individual_value| individual_value.trim_ascii().to_owned())
-            })
-            .collect_vec();
-        listener(ListenerEvent::ReceivedAlerts(alerts))
-    }
-
-    pub async fn shared_h2_connection(&self) -> Option<Http2Client<GrpcBody>> {
-        let state = self.state.lock().await;
-        match &*state {
-            TaskState::MaybeStillRunning {
-                request_tx: _,
-                response_tx: _,
-                task: _,
-                shared_h2_connection,
-            } => shared_h2_connection.clone(),
-            TaskState::SignaledToEnd(_) => None,
-            TaskState::Finished(_) => None,
-        }
+    pub fn shared_h2_connection(&self) -> Option<Http2Client<GrpcBody>> {
+        self.shared_h2_connection.clone()
     }
 
     /// Sends a request to the server and waits for the response.
@@ -265,7 +247,10 @@ impl Chat {
     /// If the request can't be sent or the response isn't received, this
     /// returns an error.
     pub async fn send(&self, request: Request) -> Result<Response, SendError> {
-        let Self { state } = self;
+        let Self {
+            state,
+            shared_h2_connection: _,
+        } = self;
 
         let Request {
             method,
@@ -296,30 +281,27 @@ impl Chat {
     /// receiving requests and responses.
     pub async fn disconnect(&self) {
         let mut guard = self.state.lock().await;
+
         // Take the existing state and leave a cheap-to-construct temporary
         // state there.
         let state = std::mem::replace(
             &mut *guard,
             TaskState::Finished(Ok(FinishReason::LocalDisconnect)),
         );
-
-        let new_state = match state {
+        *guard = match state {
             TaskState::MaybeStillRunning {
                 request_tx,
                 response_tx,
                 task,
-                shared_h2_connection,
             } => {
                 // Signal to the task, if it's still running, that it should
                 // quit. Do this by hanging up on it, at which point it will
                 // exit.
                 drop((request_tx, response_tx));
-                drop(shared_h2_connection);
                 TaskState::SignaledToEnd(task)
             }
             state @ (TaskState::SignaledToEnd(_) | TaskState::Finished(_)) => state,
         };
-        *guard = new_state
     }
 
     /// Returns `true` if the websocket is known to be connected.
@@ -336,7 +318,6 @@ impl Chat {
                 request_tx: _,
                 response_tx: _,
                 task,
-                shared_h2_connection: _,
             } => {
                 if !task.is_finished() {
                     return true;
@@ -356,8 +337,8 @@ impl Chat {
         }
     }
 
-    fn new_inner(
-        into_inner_connection: impl IntoInnerConnection,
+    fn new_inner<I: IntoInnerConnection>(
+        into_inner_connection: impl Future<Output = (http::HeaderMap, I)> + Send + 'static,
         connection_config: ConnectionConfig<
             impl GetCurrentInterface<Representation = IpAddr> + Send + Sync + 'static,
         >,
@@ -395,10 +376,15 @@ impl Chat {
             (message, OutgoingMeta::ResponseToIncoming)
         });
 
-        let inner_connection = into_inner_connection.into_inner_connection(
-            tokio_stream::StreamExt::merge(request_rx, response_rx),
-            log_tag,
-        );
+        let ws_events = into_inner_connection.map(|(headers, conn)| {
+            (
+                headers,
+                conn.into_inner_connection(
+                    tokio_stream::StreamExt::merge(request_rx, response_rx),
+                    log_tag,
+                ),
+            )
+        });
 
         // Wrap our watch receiver stream so that when the last sender is
         // dropped, polling the stream will return `Pending` forever.
@@ -406,28 +392,35 @@ impl Chat {
             tokio_stream::wrappers::WatchStream::from_changes(network_change_event)
                 .chain(futures_util::stream::pending());
 
-        let connection = ConnectionImpl {
-            inner: inner_connection,
+        let h2_shutdown_rx = shared_h2_connection.as_ref().map_or_else(
+            || Box::pin(std::future::pending()) as futures_util::future::BoxFuture<'static, ()>,
+            |c| Box::pin(c.wait_for_h2_shutdown()),
+        );
+
+        let connection_state = ConnectionState {
             requests_in_flight,
             network_change_event,
             config: connection_config,
             outgoing_request_tx: request_tx.downgrade(),
+            h2_shutdown_rx,
         };
 
         let task = tokio_runtime.spawn(spawned_task_body(
-            connection,
+            connection_state,
+            ws_events,
             listener,
             response_tx.downgrade(),
+            shared_h2_connection.clone(),
         ));
         let state = TaskState::MaybeStillRunning {
             request_tx,
             response_tx,
             task,
-            shared_h2_connection,
         };
 
         Self {
             state: TokioMutex::new(state),
+            shared_h2_connection,
         }
     }
 }
@@ -441,10 +434,10 @@ impl Responder {
     pub fn send_response(self, status: StatusCode) -> Result<(), SendError> {
         let Self { id, tx } = self;
 
-        if let Some(tx) = tx.upgrade() {
-            if let Ok(()) = tx.send(OutgoingResponse { id, status }) {
-                return Ok(());
-            }
+        if let Some(tx) = tx.upgrade()
+            && let Ok(()) = tx.send(OutgoingResponse { id, status })
+        {
+            return Ok(());
         }
 
         Err(SendError::Disconnected(DisconnectedReason::SocketClosed {
@@ -461,7 +454,6 @@ enum TaskState {
         request_tx: mpsc::Sender<OutgoingRequest>,
         response_tx: mpsc::UnboundedSender<OutgoingResponse>,
         task: JoinHandle<Result<FinishReason, TaskErrorState>>,
-        shared_h2_connection: Option<Http2Client<GrpcBody>>,
     },
     /// The task has been signalled to end and should be terminating soon, but
     /// not necessarily immediately.
@@ -609,20 +601,18 @@ pub struct ConnectionConfig<GCI> {
     pub get_current_interface: GCI,
 }
 
-#[pin_project(project = ConnectionImplProj)]
 /// State for the task running a connection.
 ///
 /// This type and its methods do not depend on being run inside of a `tokio`
 /// runtime.
-struct ConnectionImpl<I, GCI> {
-    #[pin]
-    inner: I,
+struct ConnectionState<GCI> {
     requests_in_flight: InFlightRequests,
     network_change_event: futures_util::stream::Chain<
         tokio_stream::wrappers::WatchStream<()>,
         futures_util::stream::Pending<()>,
     >,
     outgoing_request_tx: WeakSender<OutgoingRequest>,
+    h2_shutdown_rx: futures_util::future::BoxFuture<'static, ()>,
     config: ConnectionConfig<GCI>,
 }
 
@@ -650,6 +640,45 @@ impl ListenerState {
 }
 
 impl ListenerState {
+    async fn report_alerts(
+        &mut self,
+        connect_response_headers: http::HeaderMap,
+        tokio_rt: &tokio::runtime::Handle,
+    ) {
+        if let Some(timestamp_header) = connect_response_headers.get(TIMESTAMP_HEADER_NAME) {
+            match timestamp_header
+                .to_str()
+                .ok()
+                .and_then(|value| u64::from_str(value).ok())
+            {
+                Some(timestamp_millis) => {
+                    self.send_event(
+                        tokio_rt,
+                        ListenerEvent::ServerTimestamp(
+                            libsignal_protocol::Timestamp::from_epoch_millis(timestamp_millis),
+                        ),
+                    )
+                    .await
+                }
+                None => log::warn!("unexpected {TIMESTAMP_HEADER_NAME} (not a positive integer)"),
+            }
+        }
+
+        let alerts = connect_response_headers
+            .get_all(ALERT_HEADER_NAME)
+            .iter()
+            .flat_map(|value| {
+                value
+                    .to_str()
+                    .unwrap_or("[non-ASCII alert]")
+                    .split_terminator(',')
+                    .map(|individual_value| individual_value.trim_ascii().to_owned())
+            })
+            .collect_vec();
+        self.send_event(tokio_rt, ListenerEvent::ReceivedAlerts(alerts))
+            .await
+    }
+
     async fn send_event(&mut self, tokio_rt: &tokio::runtime::Handle, event: ListenerEvent) {
         let mut taken_listener = self.listener.take().expect("not running");
 
@@ -702,20 +731,21 @@ impl ListenerState {
 
 /// The body of the spawned task that backs a [`Chat`].
 ///
-/// It will run until [`ConnectionImpl::handle_one_event`] returns
+/// It will run until [`ConnectionState::handle_one_event`] returns
 /// [`Outcome::Finished`].
 async fn spawned_task_body<
     I: InnerConnection,
     GCI: GetCurrentInterface<Representation = IpAddr>,
 >(
-    connection: ConnectionImpl<I, GCI>,
+    mut connection_state: ConnectionState<GCI>,
+    ws_events: impl Future<Output = (http::HeaderMap, I)>,
     listener: EventListener,
     weak_response_tx: mpsc::WeakUnboundedSender<OutgoingResponse>,
+    shared_h2_connection: Option<Http2Client<GrpcBody>>,
 ) -> Result<FinishReason, TaskErrorState> {
-    pin_mut!(connection);
     let tokio_rt = tokio::runtime::Handle::current();
     let listener_state = ListenerState::new(listener);
-    let log_tag = connection.config.log_tag.clone();
+    let log_tag = connection_state.config.log_tag.clone();
 
     // In case the task panics, make sure the callback at least knows about the
     // disconnection.
@@ -723,14 +753,26 @@ async fn spawned_task_body<
         log::error!("[{log_tag}] chat handler task exited abnormally");
         listener_state.send_event_blocking(ListenerEvent::Finished(Err(FinishError::Unknown)));
     });
+
+    let cancel_h2_connection_on_exit =
+        shared_h2_connection.map(|h2| scopeguard::guard(h2, |h2| h2.disconnect_all()));
+
+    let (connect_response_headers, ws_events) = ws_events.await;
+    let mut ws_events = std::pin::pin!(ws_events);
+
+    listener_state
+        .report_alerts(connect_response_headers, &tokio_rt)
+        .await;
+
     let result = loop {
-        let (id, incoming_request) = match connection.as_mut().handle_one_event().await {
-            Outcome::Continue(None) => continue,
-            Outcome::Continue(Some(IncomingEvent::ReceivedRequest { id, request })) => {
-                (id, request)
-            }
-            Outcome::Finished(result) => break result,
-        };
+        let (id, incoming_request) =
+            match connection_state.handle_one_event(ws_events.as_mut()).await {
+                Outcome::Continue(None) => continue,
+                Outcome::Continue(Some(IncomingEvent::ReceivedRequest { id, request })) => {
+                    (id, request)
+                }
+                Outcome::Finished(result) => break result,
+            };
 
         log::debug!("[{log_tag}] received incoming request from server: {id}");
 
@@ -750,7 +792,8 @@ async fn spawned_task_body<
     let task_result = result.as_ref().map_err(Into::into).copied();
 
     // The loop is finishing. Make sure to tell the listener after disarming the
-    // scope guard.
+    // scope guard and performing other cleanup.
+    drop(cancel_h2_connection_on_exit);
     let mut listener = scopeguard::ScopeGuard::into_inner(listener_state);
     listener
         .send_event(
@@ -797,7 +840,6 @@ async fn send_request(
                 request_tx,
                 response_tx: _,
                 task: _,
-                shared_h2_connection: _,
             } => request_tx.clone(),
             TaskState::SignaledToEnd(_) => {
                 return Err(SendError::Disconnected(DisconnectedReason::SocketClosed {
@@ -854,11 +896,14 @@ async fn wait_for_task_to_finish(state: &mut TaskState) -> &Result<FinishReason,
             task,
             request_tx: _,
             response_tx: _,
-            shared_h2_connection: _,
         } => {
             // The send can only fail if the task has ended since it owns the
-            // other end of the channel.
-            assert!(task.is_finished());
+            // other end of the channel. However, the task might still be exiting.
+            if !task.is_finished() {
+                log::warn!(
+                    "waiting on live websocket task to exit (it should be in the process of shutting down)"
+                );
+            }
             task
         }
         TaskState::SignaledToEnd(task) => {
@@ -867,6 +912,7 @@ async fn wait_for_task_to_finish(state: &mut TaskState) -> &Result<FinishReason,
             // That's not an error, but it means the task is exiting
             // soon. We can wait for that and then use the error status
             // if there is one.
+            log::info!("waiting on live websocket task to exit (it has been signalled to end)");
             task
         }
         TaskState::Finished(finish_state) => return finish_state,
@@ -985,7 +1031,7 @@ where
 
 /// Things that could inject additional processing while waiting for an event.
 ///
-/// See [`ConnectionImpl::handle_interruption`].
+/// See [`ConnectionState::handle_interruption`].
 enum ConnectionEventInterruption {
     OutstandingRequestTimeout {
         request_id: RequestId,
@@ -994,19 +1040,20 @@ enum ConnectionEventInterruption {
     NetworkChangeEvent,
 }
 
-impl<I: InnerConnection, GCI: GetCurrentInterface<Representation = IpAddr>> ConnectionImpl<I, GCI> {
+impl<GCI: GetCurrentInterface<Representation = IpAddr>> ConnectionState<GCI> {
     async fn handle_one_event(
-        self: Pin<&mut Self>,
+        &mut self,
+        ws_events: Pin<&mut impl InnerConnection>,
     ) -> Outcome<Option<IncomingEvent>, Result<FinishReason, TaskExitError>> {
-        let ConnectionImplProj {
-            mut inner,
+        let Self {
             requests_in_flight,
             network_change_event,
             config,
             outgoing_request_tx,
-        } = self.project();
+            h2_shutdown_rx,
+        } = self;
 
-        let mut event_fut = std::pin::pin!(inner.as_mut().handle_next_event());
+        let mut event_fut = std::pin::pin!(ws_events.handle_next_event());
 
         // Poll event_fut to completion while also listening for interruptions.
         let event_to_process = loop {
@@ -1044,6 +1091,11 @@ impl<I: InnerConnection, GCI: GetCurrentInterface<Representation = IpAddr>> Conn
 
             tokio::select! {
                 inner_event = &mut event_fut => break inner_event,
+                () = h2_shutdown_rx.as_mut() => {
+                    // Treat H2 graceful shutdown as a connection failure immediately even if the
+                    // websocket is still open.
+                    break Outcome::Finished(Err(NextEventError::UnexpectedConnectionClose))
+                }
                 interruption = interruption_fut => match Self::handle_interruption(
                     config,
                     requests_in_flight,
@@ -1508,6 +1560,7 @@ impl From<SendError> for super::SendError {
 
 #[cfg(test)]
 mod test {
+    use std::error::Error;
     use std::io::Error as IoError;
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicUsize;
@@ -1517,6 +1570,8 @@ mod test {
     use futures::stream::FusedStream as _;
     use futures_util::stream::FuturesUnordered;
     use http::HeaderMap;
+    use libsignal_net_infra::http_client::Http2Connector;
+    use libsignal_net_infra::route::{Connector, HttpRouteFragment, HttpVersion};
     use rand::seq::IndexedRandom;
     use rand::{Rng as _, SeedableRng};
     use test_case::test_case;
@@ -1538,6 +1593,7 @@ mod test {
         use futures_util::future::Either;
         use futures_util::stream::FusedStream;
         use libsignal_net_infra::utils::no_network_change_events;
+        use pin_project::pin_project;
 
         use super::*;
 
@@ -1570,6 +1626,7 @@ mod test {
             pub initial_request_id: u64,
             pub post_request_interface_check_timeout: Duration,
             pub network_change_event: NetworkChangeEvent,
+            pub h2_connection: Option<Http2Client<GrpcBody>>,
         }
 
         impl Default for FakeConfig {
@@ -1578,15 +1635,22 @@ mod test {
                     initial_request_id: INITIAL_REQUEST_ID,
                     post_request_interface_check_timeout: POST_REQUEST_TIMEOUT,
                     network_change_event: no_network_change_events(),
+                    h2_connection: None,
                 }
             }
         }
 
-        pub(super) fn new_chat(listener: EventListener) -> (Chat, FakeTxRxChannels) {
+        pub(super) fn new_chat(mut listener: EventListener) -> (Chat, FakeTxRxChannels) {
             new_chat_with_config(
                 Default::default(),
                 |_| std::future::ready(Ipv4Addr::LOCALHOST.into()),
-                listener,
+                // Filter out alerts by default, most tests don't care about them
+                Box::new(move |event| match event {
+                    ListenerEvent::ReceivedAlerts(alerts) => {
+                        log::debug!("ignoring alerts {alerts:?}");
+                    }
+                    event => listener(event),
+                }),
             )
         }
         pub(super) fn new_chat_with_config(
@@ -1601,14 +1665,18 @@ mod test {
                 initial_request_id,
                 post_request_interface_check_timeout,
                 network_change_event,
+                h2_connection,
             } = config;
             let (outgoing_events_tx, outgoing_events_rx) = mpsc::unbounded_channel();
             let (incoming_events_tx, incoming_events_rx) = mpsc::unbounded_channel();
             let chat = Chat::new_inner(
-                IntoFakeInnerConnection {
-                    outgoing_events: outgoing_events_tx,
-                    incoming_events: incoming_events_rx,
-                },
+                std::future::ready((
+                    http::HeaderMap::new(),
+                    IntoFakeInnerConnection {
+                        outgoing_events: outgoing_events_tx,
+                        incoming_events: incoming_events_rx,
+                    },
+                )),
                 ConnectionConfig {
                     log_tag: "test".into(),
                     post_request_interface_check_timeout,
@@ -1618,7 +1686,7 @@ mod test {
                     },
                     get_current_interface,
                 },
-                None,
+                h2_connection,
                 network_change_event,
                 initial_request_id,
                 listener,
@@ -2444,38 +2512,101 @@ mod test {
         assert_matches!(listener_rx.recv().await, None);
     }
 
-    #[test]
-    fn reports_alerts() {
+    #[tokio::test]
+    async fn reports_alerts_and_the_server_timestamp() {
+        let tokio_rt = tokio::runtime::Handle::current();
         let (listener_tx, mut listener_rx) = mpsc::unbounded_channel();
-        let mut listener_tx: EventListener =
-            Box::new(move |evt| listener_tx.send(evt).expect("can send"));
+        let mut listener_tx = ListenerState::new(Box::new(move |evt| {
+            listener_tx.send(evt).expect("can send")
+        }));
 
-        Chat::report_alerts(http::HeaderMap::default(), &mut listener_tx);
+        // No alerts, no timestamp
+        listener_tx
+            .report_alerts(http::HeaderMap::default(), &tokio_rt)
+            .await;
         assert_matches!(
             listener_rx.try_recv().expect("present"),
             ListenerEvent::ReceivedAlerts(alerts) if alerts.is_empty()
         );
         assert_matches!(listener_rx.try_recv(), Err(TryRecvError::Empty));
 
-        Chat::report_alerts(
-            http::HeaderMap::from_iter(
-                [
-                    ("unrelated", "other"),
-                    (ALERT_HEADER_NAME, "first"),
-                    ("yet-another", "something"),
-                    (ALERT_HEADER_NAME, "second,third, fourth"),
-                    ("last-one", "x"),
-                ]
-                .map(|(name, val)| {
-                    (
-                        http::HeaderName::from_static(name),
-                        http::HeaderValue::from_static(val),
-                    )
-                }),
-            ),
-            &mut listener_tx,
-        );
+        // Alerts (and other headers), no timestamp
+        listener_tx
+            .report_alerts(
+                http::HeaderMap::from_iter(
+                    [
+                        ("unrelated", "other"),
+                        (ALERT_HEADER_NAME, "first"),
+                        ("yet-another", "something"),
+                        (ALERT_HEADER_NAME, "second,third, fourth"),
+                        ("last-one", "x"),
+                    ]
+                    .map(|(name, val)| {
+                        (
+                            http::HeaderName::from_static(name),
+                            http::HeaderValue::from_static(val),
+                        )
+                    }),
+                ),
+                &tokio_rt,
+            )
+            .await;
 
+        assert_matches!(
+            listener_rx.try_recv().expect("present"),
+            ListenerEvent::ReceivedAlerts(alerts) if alerts == ["first", "second", "third", "fourth"]
+        );
+        assert_matches!(listener_rx.try_recv(), Err(TryRecvError::Empty));
+
+        // Timestamp, no alerts
+        listener_tx
+            .report_alerts(
+                http::HeaderMap::from_iter([(TIMESTAMP_HEADER_NAME, "1784592000000")].map(
+                    |(name, val)| {
+                        (
+                            http::HeaderName::from_static(name),
+                            http::HeaderValue::from_static(val),
+                        )
+                    },
+                )),
+                &tokio_rt,
+            )
+            .await;
+
+        assert_matches!(
+            listener_rx.try_recv().expect("present"),
+            ListenerEvent::ServerTimestamp(timestamp) if timestamp.epoch_millis() == 1784592000000
+        );
+        assert_matches!(
+            listener_rx.try_recv().expect("present"),
+            ListenerEvent::ReceivedAlerts(alerts) if alerts.is_empty()
+        );
+        assert_matches!(listener_rx.try_recv(), Err(TryRecvError::Empty));
+
+        // Timestamp and alerts
+        listener_tx
+            .report_alerts(
+                http::HeaderMap::from_iter(
+                    [
+                        (ALERT_HEADER_NAME, "first"),
+                        (ALERT_HEADER_NAME, "second,third, fourth"),
+                        (TIMESTAMP_HEADER_NAME, "1784592000000"),
+                    ]
+                    .map(|(name, val)| {
+                        (
+                            http::HeaderName::from_static(name),
+                            http::HeaderValue::from_static(val),
+                        )
+                    }),
+                ),
+                &tokio_rt,
+            )
+            .await;
+
+        assert_matches!(
+            listener_rx.try_recv().expect("present"),
+            ListenerEvent::ServerTimestamp(timestamp) if timestamp.epoch_millis() == 1784592000000
+        );
         assert_matches!(
             listener_rx.try_recv().expect("present"),
             ListenerEvent::ReceivedAlerts(alerts) if alerts == ["first", "second", "third", "fourth"]
@@ -2809,7 +2940,9 @@ mod test {
                 std::future::ready(ip_addr!("192.168.0.1"))
             },
             Box::new(move |evt| {
-                let _ = listener_tx.send(evt);
+                if !matches!(evt, ListenerEvent::ReceivedAlerts(_)) {
+                    let _ = listener_tx.send(evt);
+                }
             }),
         );
 
@@ -2867,7 +3000,9 @@ mod test {
                 std::future::ready(Ipv4Addr::LOCALHOST.into())
             },
             Box::new(move |evt| {
-                let _ = listener_tx.send(evt);
+                if !matches!(evt, ListenerEvent::ReceivedAlerts(_)) {
+                    let _ = listener_tx.send(evt);
+                }
             }),
         );
 
@@ -2990,7 +3125,9 @@ mod test {
                 std::future::ready(ip_addr!("192.168.0.1"))
             },
             Box::new(move |evt| {
-                let _ = listener_tx.send(evt);
+                if !matches!(evt, ListenerEvent::ReceivedAlerts(_)) {
+                    let _ = listener_tx.send(evt);
+                }
             }),
         );
 
@@ -3266,5 +3403,127 @@ mod test {
             other_events,
         )
         .await;
+    }
+
+    #[test_case(futures_util::stream::empty())]
+    #[test_case(stream_of_events_other_than_responses())]
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn h2_shutdown_results_in_ws_shutdown(other_events: impl Stream<Item = WsEvent>) {
+        // In order to continue using the fake streams used to test the WS event handling elsewhere,
+        // we make a legitimate H2 connection but then don't run anything over it. This is still
+        // sufficient for the WS event handling to track whether the connection has exited.
+
+        let (h2_client_io, h2_server_io) = tokio::io::duplex(1024);
+
+        let h2_server =
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+        let shutdown_helper = hyper_util::server::graceful::GracefulShutdown::new();
+        let server_task = tokio::spawn(shutdown_helper.watch(h2_server.serve_connection(
+            hyper_util::rt::TokioIo::new(h2_server_io),
+            hyper::service::service_fn(|_| {
+                std::future::pending::<hyper::Result<http::Response<String>>>()
+            }),
+        )));
+
+        let h2_connection = Http2Connector::new()
+            .connect_over(
+                h2_client_io,
+                HttpRouteFragment {
+                    host_header: "fake.signal.org".into(),
+                    path_prefix: "".into(),
+                    http_version: Some(HttpVersion::Http2),
+                    front_name: None,
+                },
+                "h2",
+            )
+            .await
+            .expect("can connect");
+
+        let (listener_tx, listener_rx) = mpsc::unbounded_channel();
+        let (chat, (mut chat_events, inner_responses)) = fake::new_chat_with_config(
+            fake::FakeConfig {
+                h2_connection: Some(h2_connection.clone()),
+                ..Default::default()
+            },
+            |_| std::future::ready(Ipv4Addr::LOCALHOST.into()),
+            Box::new(move |evt| {
+                let _ = listener_tx.send(evt);
+            }),
+        );
+
+        // Send a request and receive a response just to demonstrate that things are working.
+        // Note that the WS is not connected over the H2 channel.
+
+        let request = Request {
+            method: Method::GET,
+            path: PathAndQuery::from_static("/request"),
+            headers: HeaderMap::default(),
+            body: None,
+        };
+        let mut send_request = std::pin::pin!(chat.send(request));
+
+        let receive_outbound_request = async {
+            let fake::OutgoingMessage(_message, meta) =
+                chat_events.recv().await.expect("not ended");
+            let request_id = assert_matches!(&meta, OutgoingMeta::SentRequest(id, _) => *id);
+            inner_responses
+                .send(Outcome::Continue(MessageEvent::SentMessage(meta)).into())
+                .expect("not closed");
+            request_id
+        };
+
+        // Start polling the client sending future and the server receive end.
+        // The client sends won't finish until the response to the request is
+        // received, so do't use `join!`. The server receive will complete,
+        // though.
+        let sent_request_id = select! {
+            biased;
+            response = &mut send_request => unreachable!("send finished before responses were sent: {response:?}"),
+            req = receive_outbound_request => req,
+        };
+
+        let response = ResponseProto {
+            id: Some(sent_request_id.0),
+            status: Some(200),
+            message: None,
+            headers: vec!["resp-header: value".to_string()],
+            body: None,
+        };
+
+        inner_responses
+            .send(
+                Outcome::Continue(MessageEvent::ReceivedMessage(TextOrBinary::Binary(
+                    MessageProto::from(ChatMessageProto::Response(response))
+                        .encode_to_vec()
+                        .into(),
+                )))
+                .into(),
+            )
+            .expect("can send response");
+
+        let _response = send_request.await.expect("request succeeded");
+
+        // Now we disconnect the H2 channel.
+
+        shutdown_helper.shutdown().await;
+        expect_connection_closed(
+            Duration::ZERO,
+            listener_rx,
+            (chat_events, inner_responses),
+            other_events,
+        )
+        .await;
+
+        // The specific error for an unclean exit doesn't matter too much, and in fact hyper says
+        // it's not guaranteed, but it's still worth noticing when it changes.
+        let server_side_error = server_task
+            .await
+            .expect("no panics")
+            .expect_err("H2 disconnected abruptly");
+        let underlying_io_error = server_side_error
+            .source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .expect("underlying error is an IO error");
+        assert_eq!(underlying_io_error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

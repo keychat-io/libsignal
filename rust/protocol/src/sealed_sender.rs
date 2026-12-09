@@ -8,8 +8,9 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use aes_gcm_siv::aead::generic_array::typenum::Unsigned;
-use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, KeyInit};
+use aes_gcm_siv::aead::AeadInOut as _;
+use aes_gcm_siv::aead::array::typenum::Unsigned;
+use aes_gcm_siv::{Aes256GcmSiv, KeyInit};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use prost::Message;
@@ -18,12 +19,13 @@ use rand::{CryptoRng, Rng, TryRngCore as _};
 use subtle::{Choice, ConstantTimeEq};
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
+use crate::error::SessionNotFound;
 use crate::{
     Aci, CiphertextMessageType, DeviceId, Direction, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KeyPair, KyberPreKeyStore, PreKeySignalMessage, PreKeyStore, PrivateKey,
     ProtocolAddress, PublicKey, Result, ServiceId, ServiceIdFixedWidthBinaryBytes, SessionRecord,
     SessionStore, SignalMessage, SignalProtocolError, SignedPreKeyStore, Timestamp, crypto,
-    message_encrypt, proto, session_cipher,
+    message_encrypt, proto, session_management,
 };
 
 #[derive(Debug, Clone)]
@@ -330,7 +332,7 @@ impl SenderCertificate {
 
     pub fn validate_with_trust_roots(
         &self,
-        trust_roots: &[&PublicKey],
+        trust_roots: &[impl AsRef<PublicKey>],
         validation_time: Timestamp,
     ) -> Result<bool> {
         let signer = self.signer()?;
@@ -338,7 +340,7 @@ impl SenderCertificate {
         // Check the signer against every trust root to hide which one was the correct one.
         let mut any_valid = Choice::from(0u8);
         for root in trust_roots {
-            let ok = signer.validate(root)?;
+            let ok = signer.validate(root.as_ref())?;
             any_valid |= Choice::from(u8::from(ok));
         }
         if !bool::from(any_valid) {
@@ -894,8 +896,20 @@ pub async fn sealed_sender_encrypt<R: Rng + CryptoRng>(
     now: SystemTime,
     rng: &mut R,
 ) -> Result<Vec<u8>> {
-    let message =
-        message_encrypt(ptext, destination, session_store, identity_store, now, rng).await?;
+    let sender_address = ProtocolAddress::new(
+        sender_cert.sender_uuid()?.to_owned(),
+        sender_cert.sender_device_id()?,
+    );
+    let message = message_encrypt(
+        ptext,
+        destination,
+        &sender_address,
+        session_store,
+        identity_store,
+        now,
+        rng,
+    )
+    .await?;
     let usmc = UnidentifiedSenderMessageContent::new(
         message.message_type(),
         sender_cert.clone(),
@@ -966,7 +980,12 @@ pub async fn sealed_sender_encrypt_from_usmc<R: Rng + CryptoRng>(
     let their_identity = identity_store
         .get_identity(destination)
         .await?
-        .ok_or_else(|| SignalProtocolError::SessionNotFound(destination.clone()))?;
+        .ok_or_else(|| {
+            SignalProtocolError::SessionNotFound(SessionNotFound::new(
+                destination.clone(),
+                "sealed_sender_encrypt_from_usmc",
+            ))
+        })?;
 
     let ephemeral = KeyPair::generate(rng);
 
@@ -1398,12 +1417,12 @@ where
     let ciphertext = {
         let mut ciphertext = usmc.serialized()?.to_vec();
         let symmetric_authentication_tag = Aes256GcmSiv::new(&keys.derive_k().into())
-            .encrypt_in_place_detached(
+            .encrypt_inout_detached(
                 // There's no nonce because the key is already one-use.
                 &aes_gcm_siv::Nonce::default(),
                 // And there's no associated data.
                 &[],
-                &mut ciphertext,
+                (&mut ciphertext[..]).into(),
             )
             .expect("AES-GCM-SIV encryption should not fail with a just-computed key");
         // AES-GCM-SIV expects the authentication tag to be at the end of the ciphertext
@@ -1438,7 +1457,10 @@ where
                         // Returned as a SessionNotFound error because (a) we don't have an identity
                         // error that includes the address, and (b) re-establishing the session should
                         // re-fetch the identity.
-                        SignalProtocolError::SessionNotFound(destination.clone())
+                        SignalProtocolError::SessionNotFound(SessionNotFound::new(
+                            destination.clone(),
+                            "sealed_sender_multi_recipient_encrypt_impl",
+                        ))
                     })?;
             identity_keys_and_ranges.push((their_identity, i..i + count));
         }
@@ -1765,9 +1787,8 @@ impl<'a> SealedSenderV2SentMessage<'a> {
     /// Returns the offset of `addr` within `self.full_message`, or `None` if `addr` does not lie
     /// within `self.full_message`.
     ///
-    /// A stripped-down version of [a dormant Rust RFC][subslice-offset].
-    ///
-    /// [subslice-offset]: https://github.com/rust-lang/rfcs/pull/2796
+    /// TODO: replace with slice::element_offset at MSRV 1.94. That API doesn't accept
+    /// "one-past-the-end" addresses, but we don't make use of that anyway in either caller.
     #[inline]
     fn offset_within_full_message(&self, addr: *const u8) -> Option<usize> {
         // Arithmetic on addresses is valid for offsets within a byte array.
@@ -2027,13 +2048,15 @@ pub async fn sealed_sender_decrypt(
         usmc.sender()?.sender_uuid()?.to_string(),
         usmc.sender()?.sender_device_id()?,
     );
+    let local_address = ProtocolAddress::new(local_uuid, local_device_id);
 
     let message = match usmc.msg_type()? {
         CiphertextMessageType::Whisper => {
             let ctext = SignalMessage::try_from(usmc.contents()?)?;
-            session_cipher::message_decrypt_signal(
+            session_management::message_decrypt_signal(
                 &ctext,
                 &remote_address,
+                &local_address,
                 session_store,
                 identity_store,
                 &mut rng,
@@ -2042,9 +2065,10 @@ pub async fn sealed_sender_decrypt(
         }
         CiphertextMessageType::PreKey => {
             let ctext = PreKeySignalMessage::try_from(usmc.contents()?)?;
-            session_cipher::message_decrypt_prekey(
+            session_management::message_decrypt_prekey(
                 &ctext,
                 &remote_address,
+                &local_address,
                 session_store,
                 identity_store,
                 pre_key_store,
@@ -2053,11 +2077,12 @@ pub async fn sealed_sender_decrypt(
                 &mut rng,
             )
             .await?
+            .plaintext
         }
         msg_type => {
             return Err(SignalProtocolError::InvalidMessage(
                 msg_type,
-                "unexpected message type for sealed_sender_decrypt",
+                format!("unexpected message type for sealed_sender_decrypt: {msg_type:?}"),
             ));
         }
     };

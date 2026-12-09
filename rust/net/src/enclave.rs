@@ -7,10 +7,11 @@ use std::marker::PhantomData;
 use std::time::SystemTime;
 
 use attest::svr2::RaftConfig;
-use attest::{cds2, enclave};
+use attest::{cds2, enclave, nitro};
 use derive_where::derive_where;
 use http::uri::PathAndQuery;
-use libsignal_net_infra::errors::{LogSafeDisplay, RetryLater};
+use libsignal_core::LogSafeDisplay;
+use libsignal_net_infra::errors::RetryLater;
 use libsignal_net_infra::extract_retry_later;
 use libsignal_net_infra::route::{
     DirectTcpRouteProvider, DomainFrontRouteProvider, HttpsProvider, TlsRouteProvider,
@@ -21,6 +22,7 @@ use libsignal_net_infra::ws::attested::{
 };
 use libsignal_net_infra::ws::{self, WebSocketConnectError, WebSocketError};
 
+use crate::certs::{ExpireEd25519Root, ExpireRsaRoot};
 use crate::env::{DomainConfig, SvrBEnv};
 use crate::infra::{EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm};
 use crate::svr::SvrConnection;
@@ -47,11 +49,15 @@ pub trait EnclaveKind {
     fn url_path(enclave: &[u8]) -> PathAndQuery;
 }
 
-pub trait SvrBFlavor: EnclaveKind {}
+pub trait SvrFlavor: EnclaveKind {}
+
+pub trait SvrBFlavor: SvrFlavor {}
 
 pub enum Cdsi {}
 
 pub enum SvrSgx {}
+
+pub enum SvrNitro {}
 
 impl EnclaveKind for Cdsi {
     type RaftConfigType = ();
@@ -68,7 +74,29 @@ impl EnclaveKind for SvrSgx {
     }
 }
 
+impl EnclaveKind for SvrNitro {
+    type RaftConfigType = &'static RaftConfig;
+    fn url_path(enclave: &[u8]) -> PathAndQuery {
+        PathAndQuery::try_from(format!(
+            "/v1/{}",
+            std::str::from_utf8(enclave).expect("valid utf8")
+        ))
+        .expect("valid path")
+    }
+}
+
+impl SvrFlavor for SvrSgx {}
 impl SvrBFlavor for SvrSgx {}
+
+impl SvrFlavor for SvrNitro {}
+impl SvrBFlavor for SvrNitro {}
+
+pub trait NewHandshake: EnclaveKind + Sized {
+    fn new_handshake(
+        params: &EndpointParams<Self>,
+        attestation_message: &[u8],
+    ) -> enclave::Result<enclave::Handshake>;
+}
 
 /// Log-safe human-readable label for a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +193,7 @@ pub trait PpssSetup {
 }
 
 impl PpssSetup for SvrBEnv<'_> {
-    type ConnectionResults = Result<SvrConnection<SvrSgx>, Error>;
+    type ConnectionResults = Result<SvrConnection, Error>;
     type ServerIds = [u64; 1];
 
     fn server_ids() -> Self::ServerIds {
@@ -209,12 +237,90 @@ pub struct EnclaveEndpoint<'a, E: EnclaveKind> {
     pub params: EndpointParams<'a, E>,
 }
 
-pub trait NewHandshake: EnclaveKind + Sized {
-    fn new_handshake(
-        params: &EndpointParams<Self>,
-        attestation_message: &[u8],
-    ) -> enclave::Result<enclave::Handshake>;
+/// `dyn`-compatible abstraction over [`EnclaveEndpoint`] and its associated [`EnclaveKind`].
+pub trait AnyEnclaveEndpoint: Send + Sync {
+    fn domain_config(&self) -> &DomainConfig;
+
+    fn ws_config(&self) -> &ws::Config;
+
+    fn new_handshake(&self, attestation_message: &[u8]) -> enclave::Result<enclave::Handshake>;
+
+    fn enclave_websocket_provider_with_options(
+        &self,
+        enable_domain_fronting: EnableDomainFronting,
+        enforce_minimum_tls: EnforceMinimumTls,
+        expire_ed25519_root: ExpireEd25519Root,
+        expire_rsa_root: ExpireRsaRoot,
+        override_nagle_algorithm: OverrideNagleAlgorithm,
+    ) -> WebSocketProvider<
+        HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>>,
+    >;
+
+    fn enclave_websocket_provider(
+        &self,
+        enable_domain_fronting: EnableDomainFronting,
+    ) -> WebSocketProvider<
+        HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>>,
+    > {
+        self.enclave_websocket_provider_with_options(
+            enable_domain_fronting,
+            EnforceMinimumTls::Yes,
+            ExpireEd25519Root::No,
+            ExpireRsaRoot::No,
+            OverrideNagleAlgorithm::UseSystemDefault,
+        )
+    }
 }
+
+impl<E: NewHandshake> AnyEnclaveEndpoint for EnclaveEndpoint<'_, E> {
+    fn domain_config(&self) -> &DomainConfig {
+        &self.domain_config
+    }
+
+    fn ws_config(&self) -> &ws::Config {
+        &self.ws_config
+    }
+
+    fn new_handshake(&self, attestation_message: &[u8]) -> enclave::Result<enclave::Handshake> {
+        E::new_handshake(&self.params, attestation_message)
+    }
+
+    fn enclave_websocket_provider_with_options(
+        &self,
+        enable_domain_fronting: EnableDomainFronting,
+        enforce_minimum_tls: EnforceMinimumTls,
+        expire_ed25519_root: ExpireEd25519Root,
+        expire_rsa_root: ExpireRsaRoot,
+        override_nagle_algorithm: OverrideNagleAlgorithm,
+    ) -> WebSocketProvider<
+        HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>>,
+    > {
+        let Self {
+            domain_config,
+            ws_config: _,
+            params,
+        } = self;
+        let http_provider = domain_config.connect.route_provider_with_options(
+            enable_domain_fronting,
+            enforce_minimum_tls,
+            expire_ed25519_root,
+            expire_rsa_root,
+            override_nagle_algorithm,
+        );
+
+        let ws_fragment = WebSocketRouteFragment {
+            ws_config: Default::default(),
+            endpoint: E::url_path(params.mr_enclave.as_ref()),
+            headers: Default::default(),
+        };
+
+        WebSocketProvider::new(ws_fragment, http_provider)
+    }
+}
+
+/// Marker trait for any [`AnyEnclaveEndpoint`] that has an [`SvrFlavor`] kind.
+pub trait AnySvrEnclaveEndpoint: AnyEnclaveEndpoint {}
+impl<E: SvrFlavor> AnySvrEnclaveEndpoint for EnclaveEndpoint<'_, E> where Self: AnyEnclaveEndpoint {}
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum Error {
@@ -227,7 +333,7 @@ pub enum Error {
     /// Protocol error after establishing a connection: {0}
     Protocol(AttestedProtocolError),
     /// Enclave attestation failed: {0}
-    AttestationError(attest::enclave::Error),
+    AttestationError(enclave::Error),
     /// No connection attempts succeeded before timeout
     AllConnectionAttemptsFailed,
 }
@@ -251,70 +357,15 @@ impl From<WebSocketServiceConnectError> for Error {
                 response,
                 received_at: _,
             } => {
-                if response.status() == http::StatusCode::TOO_MANY_REQUESTS {
-                    if let Some(retry_later) = extract_retry_later(response.headers()) {
-                        return Self::RateLimited(retry_later);
-                    }
+                if response.status() == http::StatusCode::TOO_MANY_REQUESTS
+                    && let Some(retry_later) = extract_retry_later(response.headers())
+                {
+                    return Self::RateLimited(retry_later);
                 }
                 Self::WebSocket(WebSocketError::Http(response))
             }
             WebSocketServiceConnectError::Connect(e, _) => Self::WebSocketConnect(e),
         }
-    }
-}
-
-impl<E: EnclaveKind> EnclaveEndpoint<'_, E> {
-    pub fn enclave_websocket_provider(
-        &self,
-        enable_domain_fronting: EnableDomainFronting,
-    ) -> WebSocketProvider<
-        HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>>,
-    > {
-        let Self {
-            domain_config,
-            ws_config: _,
-            params,
-        } = self;
-        let http_provider = domain_config.connect.route_provider(
-            enable_domain_fronting,
-            OverrideNagleAlgorithm::UseSystemDefault,
-        );
-
-        let ws_fragment = WebSocketRouteFragment {
-            ws_config: Default::default(),
-            endpoint: E::url_path(params.mr_enclave.as_ref()),
-            headers: Default::default(),
-        };
-
-        WebSocketProvider::new(ws_fragment, http_provider)
-    }
-
-    pub fn enclave_websocket_provider_with_options(
-        &self,
-        enable_domain_fronting: EnableDomainFronting,
-        enforce_minimum_tls: EnforceMinimumTls,
-        override_nagle_algorithm: OverrideNagleAlgorithm,
-    ) -> WebSocketProvider<
-        HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>>,
-    > {
-        let Self {
-            domain_config,
-            ws_config: _,
-            params,
-        } = self;
-        let http_provider = domain_config.connect.route_provider_with_options(
-            enable_domain_fronting,
-            enforce_minimum_tls,
-            override_nagle_algorithm,
-        );
-
-        let ws_fragment = WebSocketRouteFragment {
-            ws_config: Default::default(),
-            endpoint: E::url_path(params.mr_enclave.as_ref()),
-            headers: Default::default(),
-        };
-
-        WebSocketProvider::new(ws_fragment, http_provider)
     }
 }
 
@@ -331,6 +382,23 @@ impl NewHandshake for SvrSgx {
                 .raft_config
                 .as_raft_config()
                 .expect("Raft config must be present for SGX"),
+        )
+    }
+}
+
+impl NewHandshake for SvrNitro {
+    fn new_handshake(
+        params: &EndpointParams<Self>,
+        attestation_message: &[u8],
+    ) -> enclave::Result<enclave::Handshake> {
+        nitro::new_handshake(
+            params.mr_enclave.as_ref(),
+            attestation_message,
+            SystemTime::now(),
+            params
+                .raft_config
+                .as_raft_config()
+                .expect("Raft config must be present for Nitro"),
         )
     }
 }

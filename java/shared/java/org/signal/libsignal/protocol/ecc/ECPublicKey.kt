@@ -14,7 +14,6 @@ import java.util.Arrays
 
 public final class ECPublicKey :
   NativeHandleGuard.SimpleOwner,
-  Comparable<ECPublicKey>,
   SerializablePublicKey {
   @Deprecated("use the constructor that takes an offset and length")
   @Throws(InvalidKeyException::class)
@@ -23,6 +22,8 @@ public final class ECPublicKey :
   @Throws(InvalidKeyException::class)
   public constructor(serialized: ByteArray) : this(serialized, 0, serialized.size)
 
+  // The Rust side checks that offset and length are in bounds, and throws IllegalArgumentException
+  // if they aren't.
   @Throws(InvalidKeyException::class)
   public constructor(
     serialized: ByteArray,
@@ -102,22 +103,22 @@ public final class ECPublicKey :
 
   override fun equals(other: Any?): Boolean =
     when (other) {
-      null -> false
-      is ECPublicKey ->
+      null -> {
+        false
+      }
+
+      is ECPublicKey -> {
         this.guardedMap { thisHandle ->
           other.guardedMap { thatHandle ->
             Native.ECPublicKey_Equals(thisHandle, thatHandle)
           }
         }
-      else -> false
+      }
+
+      else -> {
+        false
+      }
     }
 
   public override fun hashCode(): Int = Arrays.hashCode(this.serialize())
-
-  public override fun compareTo(other: ECPublicKey): Int =
-    this.guardedMap { thisHandle ->
-      other.guardedMap { otherHandle ->
-        Native.ECPublicKey_Compare(thisHandle, otherHandle)
-      }
-    }
 }

@@ -193,7 +193,14 @@ it('DecryptionErrorMessage', async () => {
   // Set up the session with a message from A to B.
 
   const bAddress = SignalClient.ProtocolAddress.new(bUuid, bDeviceId);
-  await SignalClient.processPreKeyBundle(bPreKeyBundle, bAddress, aSess, aKeys);
+  const aAddress = SignalClient.ProtocolAddress.new(aUuid, aDeviceId);
+  await SignalClient.processPreKeyBundle(
+    bPreKeyBundle,
+    bAddress,
+    aAddress,
+    aSess,
+    aKeys
+  );
 
   const aPlaintext = Buffer.from('hi there', 'utf8');
 
@@ -220,10 +227,10 @@ it('DecryptionErrorMessage', async () => {
   );
 
   // Pretend to send a message from B back to A that "fails".
-  const aAddress = SignalClient.ProtocolAddress.new(aUuid, aDeviceId);
   const bCiphertext = await SignalClient.signalEncrypt(
     Buffer.from('reply', 'utf8'),
     aAddress,
+    bAddress,
     bSess,
     bKeys
   );
@@ -447,7 +454,10 @@ describe('SenderKeyDistributionMessage Store API', () => {
       distributionId,
       undefined as unknown as SignalClient.SenderKeyStore
     );
-    await assert.isRejected(messagePromise, TypeError);
+    await assert.isRejected(
+      messagePromise,
+      /Cannot read properties of undefined/
+    );
 
     const messagePromise2 = SignalClient.SenderKeyDistributionMessage.create(
       {} as unknown as SignalClient.ProtocolAddress,
@@ -715,6 +725,73 @@ async function makePQXDHBundle(
   );
 }
 
+// Sets up a session in both directions, then has Bob archive his session with
+// Alice, so that Alice's next message is decrypted on an archived session.
+async function setUpArchivedSession(
+  makeBundle: typeof makePQXDHBundle
+): Promise<{
+  aliceStores: TestStores;
+  bobStores: TestStores;
+  aAddress: SignalClient.ProtocolAddress;
+  bAddress: SignalClient.ProtocolAddress;
+}> {
+  const aliceStores = new TestStores();
+  const bobStores = new TestStores();
+
+  const aAddress = SignalClient.ProtocolAddress.new('+14151111111', 1);
+  const bAddress = SignalClient.ProtocolAddress.new('+19192222222', 1);
+
+  await SignalClient.processPreKeyBundle(
+    await makeBundle(bAddress, bobStores),
+    bAddress,
+    aAddress,
+    aliceStores.session,
+    aliceStores.identity
+  );
+  const aCiphertext = await SignalClient.signalEncrypt(
+    Buffer.from('hello', 'utf8'),
+    bAddress,
+    aAddress,
+    aliceStores.session,
+    aliceStores.identity
+  );
+  await SignalClient.signalDecryptPreKey(
+    SignalClient.PreKeySignalMessage.deserialize(aCiphertext.serialize()),
+    aAddress,
+    bAddress,
+    bobStores.session,
+    bobStores.identity,
+    bobStores.prekey,
+    bobStores.signed,
+    bobStores.kyber
+  );
+  const bCiphertext = await SignalClient.signalEncrypt(
+    Buffer.from('hi', 'utf8'),
+    aAddress,
+    bAddress,
+    bobStores.session,
+    bobStores.identity
+  );
+  await SignalClient.signalDecrypt(
+    SignalClient.SignalMessage.deserialize(bCiphertext.serialize()),
+    bAddress,
+    aAddress,
+    aliceStores.session,
+    aliceStores.identity
+  );
+
+  // Decrypts on active sessions call saveIdentity, not recordReceivedIdentity.
+  assert.isEmpty(aliceStores.identity.receivedIdentities);
+  assert.isEmpty(bobStores.identity.receivedIdentities);
+
+  const session = await bobStores.session.getSession(aAddress);
+  assert(session !== null);
+  session.archiveCurrentState();
+  await bobStores.session.saveSession(aAddress, session);
+
+  return { aliceStores, bobStores, aAddress, bAddress };
+}
+
 for (const testCase of sessionVersionTestCases) {
   describe(`Session ${testCase.suffix}`, () => {
     it('BasicPreKeyMessaging', async () => {
@@ -729,6 +806,7 @@ for (const testCase of sessionVersionTestCases) {
       await SignalClient.processPreKeyBundle(
         bPreKeyBundle,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -737,6 +815,7 @@ for (const testCase of sessionVersionTestCases) {
       const aCiphertext = await SignalClient.signalEncrypt(
         aMessage,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -753,6 +832,7 @@ for (const testCase of sessionVersionTestCases) {
       const bDPlaintext = await SignalClient.signalDecryptPreKey(
         aCiphertextR,
         aAddress,
+        bAddress,
         bobStores.session,
         bobStores.identity,
         bobStores.prekey,
@@ -769,6 +849,7 @@ for (const testCase of sessionVersionTestCases) {
       const bCiphertext = await SignalClient.signalEncrypt(
         bMessage,
         aAddress,
+        bAddress,
         bobStores.session,
         bobStores.identity
       );
@@ -785,6 +866,7 @@ for (const testCase of sessionVersionTestCases) {
       const aDPlaintext = await SignalClient.signalDecrypt(
         bCiphertextR,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -813,6 +895,66 @@ for (const testCase of sessionVersionTestCases) {
       );
     });
 
+    it('reports archived-session decrypts through recordReceivedIdentity', async () => {
+      const { aliceStores, bobStores, aAddress, bAddress } =
+        await setUpArchivedSession(testCase.makeBundle);
+
+      const message = Buffer.from('on an archived session', 'utf8');
+      const ciphertext = await SignalClient.signalEncrypt(
+        message,
+        bAddress,
+        aAddress,
+        aliceStores.session,
+        aliceStores.identity
+      );
+      assert.deepEqual(
+        ciphertext.type(),
+        SignalClient.CiphertextMessageType.Whisper
+      );
+      const plaintext = await SignalClient.signalDecrypt(
+        SignalClient.SignalMessage.deserialize(ciphertext.serialize()),
+        aAddress,
+        bAddress,
+        bobStores.session,
+        bobStores.identity
+      );
+      assert.deepEqual(plaintext, message);
+
+      const aliceKey = (
+        await aliceStores.identity.getIdentityKey()
+      ).getPublicKey();
+      assert.equal(bobStores.identity.receivedIdentities.length, 1);
+      const [received] = bobStores.identity.receivedIdentities;
+      assert.equal(received.name.name(), aAddress.name());
+      assert.equal(received.name.deviceId(), aAddress.deviceId());
+      assert(received.key.equals(aliceKey));
+    });
+
+    it('fails decryption when recordReceivedIdentity throws', async () => {
+      const { aliceStores, bobStores, aAddress, bAddress } =
+        await setUpArchivedSession(testCase.makeBundle);
+
+      const ciphertext = await SignalClient.signalEncrypt(
+        Buffer.from('on an archived session', 'utf8'),
+        bAddress,
+        aAddress,
+        aliceStores.session,
+        aliceStores.identity
+      );
+
+      bobStores.identity.failRecordReceivedIdentity = true;
+      await assert.isRejected(
+        SignalClient.signalDecrypt(
+          SignalClient.SignalMessage.deserialize(ciphertext.serialize()),
+          aAddress,
+          bAddress,
+          bobStores.session,
+          bobStores.identity
+        ),
+        'recordReceivedIdentity failed'
+      );
+    });
+
     it('handles duplicated messages', async () => {
       const aliceStores = new TestStores();
       const bobStores = new TestStores();
@@ -825,6 +967,7 @@ for (const testCase of sessionVersionTestCases) {
       await SignalClient.processPreKeyBundle(
         bPreKeyBundle,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -833,6 +976,7 @@ for (const testCase of sessionVersionTestCases) {
       const aCiphertext = await SignalClient.signalEncrypt(
         aMessage,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -849,6 +993,7 @@ for (const testCase of sessionVersionTestCases) {
       const bDPlaintext = await SignalClient.signalDecryptPreKey(
         aCiphertextR,
         aAddress,
+        bAddress,
         bobStores.session,
         bobStores.identity,
         bobStores.prekey,
@@ -861,6 +1006,7 @@ for (const testCase of sessionVersionTestCases) {
         await SignalClient.signalDecryptPreKey(
           aCiphertextR,
           aAddress,
+          bAddress,
           bobStores.session,
           bobStores.identity,
           bobStores.prekey,
@@ -886,6 +1032,7 @@ for (const testCase of sessionVersionTestCases) {
       const bCiphertext = await SignalClient.signalEncrypt(
         bMessage,
         aAddress,
+        bAddress,
         bobStores.session,
         bobStores.identity
       );
@@ -902,6 +1049,7 @@ for (const testCase of sessionVersionTestCases) {
       const aDPlaintext = await SignalClient.signalDecrypt(
         bCiphertextR,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -912,6 +1060,7 @@ for (const testCase of sessionVersionTestCases) {
         await SignalClient.signalDecrypt(
           bCiphertextR,
           bAddress,
+          aAddress,
           aliceStores.session,
           aliceStores.identity
         );
@@ -931,6 +1080,7 @@ for (const testCase of sessionVersionTestCases) {
       const aliceStores = new TestStores();
       const bobStores = new TestStores();
 
+      const aAddress = SignalClient.ProtocolAddress.new('+14151111111', 1);
       const bAddress = SignalClient.ProtocolAddress.new('+19192222222', 1);
 
       const bPreKeyBundle = await testCase.makeBundle(bAddress, bobStores);
@@ -938,6 +1088,7 @@ for (const testCase of sessionVersionTestCases) {
       await SignalClient.processPreKeyBundle(
         bPreKeyBundle,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity,
         new Date('2020-01-01')
@@ -951,6 +1102,7 @@ for (const testCase of sessionVersionTestCases) {
       const aCiphertext = await SignalClient.signalEncrypt(
         aMessage,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity,
         new Date('2020-01-01')
@@ -969,6 +1121,7 @@ for (const testCase of sessionVersionTestCases) {
         SignalClient.signalEncrypt(
           aMessage,
           bAddress,
+          aAddress,
           aliceStores.session,
           aliceStores.identity,
           new Date('2023-01-01')
@@ -993,6 +1146,7 @@ for (const testCase of sessionVersionTestCases) {
       await SignalClient.processPreKeyBundle(
         bPreKeyBundle,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -1001,6 +1155,7 @@ for (const testCase of sessionVersionTestCases) {
       const aCiphertext = await SignalClient.signalEncrypt(
         aMessage,
         bAddress,
+        aAddress,
         aliceStores.session,
         aliceStores.identity
       );
@@ -1017,6 +1172,7 @@ for (const testCase of sessionVersionTestCases) {
       void (await SignalClient.signalDecryptPreKey(
         aCiphertextR,
         aAddress,
+        bAddress,
         bobStores.session,
         bobStores.identity,
         bobStores.prekey,
@@ -1028,6 +1184,7 @@ for (const testCase of sessionVersionTestCases) {
         SignalClient.signalDecryptPreKey(
           aCiphertextR,
           mAddress,
+          bAddress,
           bobStores.session,
           bobStores.identity,
           bobStores.prekey,

@@ -12,13 +12,13 @@ use std::sync::Arc;
 use boring_signal::ssl::SslVersion;
 use const_str::{hex, ip_addr};
 use http::HeaderValue;
-use libsignal_keytrans::{DeploymentMode, PublicConfig, VerifyingKey, VerifyingKeys, VrfPublicKey};
+use libsignal_keytrans::{AuditorKeys, PublicConfig, VerifyingKey, VrfPublicKey};
 use libsignal_net_infra::certs::RootCertificates;
 use libsignal_net_infra::dns::lookup_result::LookupResult;
 use libsignal_net_infra::host::Host;
 use libsignal_net_infra::route::{
     DirectTcpRouteProvider, DomainFrontConfig, DomainFrontRouteProvider, HttpVersion,
-    HttpsProvider, TlsRouteProvider,
+    HttpsProvider, ReflectorProviderConfig, TlsRouteProvider,
 };
 use libsignal_net_infra::{
     AsStaticHttpHeader, ConnectionParams, EnableDomainFronting, EnforceMinimumTls,
@@ -28,9 +28,15 @@ use nonzero_ext::nonzero;
 use rand::seq::SliceRandom;
 use rand::{Rng, rng};
 
-use crate::certs::{PROXY_G_ROOT_CERTIFICATES, SIGNAL_ROOT_CERTIFICATES};
+use crate::certs::{
+    ExpireEd25519Root, ExpireRsaRoot, PROXY_G_ROOT_CERTIFICATES, SIGNAL_ROOT_CERTIFICATES,
+    SignalRootCertificates as _,
+};
 use crate::chat::RECOMMENDED_CHAT_WS_CONFIG;
-use crate::enclave::{Cdsi, EnclaveEndpoint, EndpointParams, MrEnclave, SvrSgx};
+use crate::connect_state::ServiceName;
+use crate::enclave::{
+    AnySvrEnclaveEndpoint, Cdsi, EnclaveEndpoint, EndpointParams, MrEnclave, SvrSgx,
+};
 
 const DEFAULT_HTTPS_PORT: NonZeroU16 = nonzero!(443_u16);
 pub const TIMESTAMP_HEADER_NAME: &str = "x-signal-timestamp";
@@ -39,32 +45,15 @@ pub(crate) const CONNECTION_INVALIDATED_CLOSE_CODE: u16 = 4401;
 pub(crate) const CONNECTED_ELSEWHERE_CLOSE_CODE: u16 = 4409;
 
 const DOMAIN_CONFIG_CHAT: DomainConfig = DomainConfig {
-    ip_v4: &[
-        ip_addr!(v4, "76.223.92.165"),
-        ip_addr!(v4, "13.248.212.111"),
-    ],
+    ip_v4: &[ip_addr!(v4, "76.223.66.180"), ip_addr!(v4, "15.197.251.99")],
     ip_v6: &[
-        ip_addr!(v6, "2600:9000:a507:ab6d:4ce3:2f58:25d7:9cbf"),
-        ip_addr!(v6, "2600:9000:a61f:527c:d5eb:a431:5239:3232"),
+        ip_addr!(v6, "2600:9000:a507:ab6d:575d:9d9f:64af:7a5a"),
+        ip_addr!(v6, "2600:9000:a61f:527c:8e4a:4b48:bbfd:c9bb"),
     ],
     connect: ConnectionConfig {
-        hostname: "chat.signal.org",
-        port: DEFAULT_HTTPS_PORT,
-        cert: SIGNAL_ROOT_CERTIFICATES,
-        min_tls_version: Some(SslVersion::TLS1_3),
-        http_version: Some(HttpVersion::Http1_1),
-        confirmation_header_name: Some(TIMESTAMP_HEADER_NAME),
-        proxy: Some(ConnectionProxyConfig {
-            path_prefix: "/service",
-            configs: [PROXY_CONFIG_F_PROD, PROXY_CONFIG_G],
-        }),
-    },
-};
-
-const DOMAIN_CONFIG_EXPERIMENTAL_CHAT_H2: DomainConfig = DomainConfig {
-    ip_v4: &[],
-    ip_v6: &[],
-    connect: ConnectionConfig {
+        // Keeping the service names in sync makes it so we don't have to carefully track which
+        // config we're using.
+        service: ServiceName("chat"),
         hostname: "grpc.chat.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -72,25 +61,29 @@ const DOMAIN_CONFIG_EXPERIMENTAL_CHAT_H2: DomainConfig = DomainConfig {
         http_version: Some(HttpVersion::Http2),
         confirmation_header_name: Some(TIMESTAMP_HEADER_NAME),
         // This won't use H2, but we still want it as a fallback.
-        proxy: DOMAIN_CONFIG_CHAT.connect.proxy,
+        proxy: Some(ConnectionProxyConfig {
+            path_prefix: "/service",
+            configs: [PROXY_CONFIG_F_PROD, PROXY_CONFIG_G],
+        }),
     },
 };
 
 const DOMAIN_CONFIG_CHAT_STAGING: DomainConfig = DomainConfig {
     ip_v4: &[
-        ip_addr!(v4, "76.223.72.142"),
-        ip_addr!(v4, "13.248.206.115"),
+        ip_addr!(v4, "99.83.186.178"),
+        ip_addr!(v4, "166.117.39.117"),
     ],
     ip_v6: &[
-        ip_addr!(v6, "2600:9000:a507:ab6d:7b25:2580:8bd6:3b93"),
-        ip_addr!(v6, "2600:9000:a61f:527c:2215:cd9:bac6:a2f8"),
+        ip_addr!(v6, "2600:9000:a61f:527c:a456:24e3:e151:80d"),
+        ip_addr!(v6, "2600:9000:a507:ab6d:8674:deea:e137:6b31"),
     ],
     connect: ConnectionConfig {
-        hostname: "chat.staging.signal.org",
+        service: ServiceName("chat"),
+        hostname: "grpc.chat.staging.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
         min_tls_version: Some(SslVersion::TLS1_3),
-        http_version: Some(HttpVersion::Http1_1),
+        http_version: Some(HttpVersion::Http2),
         confirmation_header_name: Some(TIMESTAMP_HEADER_NAME),
         proxy: Some(ConnectionProxyConfig {
             path_prefix: "/service-staging",
@@ -99,23 +92,9 @@ const DOMAIN_CONFIG_CHAT_STAGING: DomainConfig = DomainConfig {
     },
 };
 
-const DOMAIN_CONFIG_EXPERIMENTAL_CHAT_H2_STAGING: DomainConfig = DomainConfig {
-    ip_v4: &[],
-    ip_v6: &[],
-    connect: ConnectionConfig {
-        hostname: "grpc.chat.staging.signal.org",
-        port: DEFAULT_HTTPS_PORT,
-        cert: SIGNAL_ROOT_CERTIFICATES,
-        min_tls_version: Some(SslVersion::TLS1_3),
-        http_version: Some(HttpVersion::Http2),
-        confirmation_header_name: Some(TIMESTAMP_HEADER_NAME),
-        // This won't use H2, but we still want it as a fallback.
-        proxy: DOMAIN_CONFIG_CHAT_STAGING.connect.proxy,
-    },
-};
-
 const DOMAIN_CONFIG_CDSI: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("cdsi"),
         hostname: "cdsi.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -133,6 +112,7 @@ const DOMAIN_CONFIG_CDSI: DomainConfig = DomainConfig {
 
 const DOMAIN_CONFIG_CDSI_STAGING: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("cdsi"),
         hostname: "cdsi.staging.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -150,6 +130,7 @@ const DOMAIN_CONFIG_CDSI_STAGING: DomainConfig = DomainConfig {
 
 const DOMAIN_CONFIG_SVR2: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("svr2"),
         hostname: "svr2.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -183,6 +164,7 @@ const DOMAIN_CONFIG_SVR2: DomainConfig = DomainConfig {
 
 const DOMAIN_CONFIG_SVR2_STAGING: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("svr2"),
         hostname: "svr2.staging.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -212,6 +194,7 @@ const DOMAIN_CONFIG_SVR2_STAGING: DomainConfig = DomainConfig {
 
 const DOMAIN_CONFIG_SVRB_STAGING: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("svrb"),
         hostname: "svrb.staging.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -241,6 +224,7 @@ const DOMAIN_CONFIG_SVRB_STAGING: DomainConfig = DomainConfig {
 
 const DOMAIN_CONFIG_SVRB_PROD: DomainConfig = DomainConfig {
     connect: ConnectionConfig {
+        service: ServiceName("svrb"),
         hostname: "svrb.signal.org",
         port: DEFAULT_HTTPS_PORT,
         cert: SIGNAL_ROOT_CERTIFICATES,
@@ -270,6 +254,46 @@ const DOMAIN_CONFIG_SVRB_PROD: DomainConfig = DomainConfig {
         ip_addr!(v6, "2603:1030:c02:5::632"),
         ip_addr!(v6, "2603:1030:f00:3::27"),
     ],
+};
+
+#[expect(unused)]
+const DOMAIN_CONFIG_BTS_PRODUCTION: DomainConfig = DomainConfig {
+    connect: ConnectionConfig {
+        service: ServiceName("bts"),
+        hostname: "bts.signal.org",
+        port: DEFAULT_HTTPS_PORT,
+        cert: SIGNAL_ROOT_CERTIFICATES,
+        min_tls_version: Some(SslVersion::TLS1_3),
+        http_version: Some(HttpVersion::Http1_1),
+        confirmation_header_name: None,
+        proxy: Some(ConnectionProxyConfig {
+            path_prefix: "/bts",
+            configs: [PROXY_CONFIG_F_PROD, PROXY_CONFIG_G],
+        }),
+    },
+    // TODO: replace with actual IPs prior to use
+    ip_v4: &[ip_addr!(v4, "75.2.91.98")],
+    ip_v6: &[],
+};
+
+#[expect(unused)]
+const DOMAIN_CONFIG_BTS_STAGING: DomainConfig = DomainConfig {
+    connect: ConnectionConfig {
+        service: ServiceName("bts"),
+        hostname: "bts.staging.signal.org",
+        port: DEFAULT_HTTPS_PORT,
+        cert: SIGNAL_ROOT_CERTIFICATES,
+        min_tls_version: Some(SslVersion::TLS1_3),
+        http_version: Some(HttpVersion::Http1_1),
+        confirmation_header_name: None,
+        proxy: Some(ConnectionProxyConfig {
+            path_prefix: "/bts-staging",
+            configs: [PROXY_CONFIG_F_STAGING, PROXY_CONFIG_G],
+        }),
+    },
+    // TODO: replace with actual IPs prior to use
+    ip_v4: &[ip_addr!(v4, "75.2.86.85"), ip_addr!(v4, "99.83.239.137")],
+    ip_v6: &[],
 };
 
 pub const PROXY_CONFIG_F_PROD: ProxyConfig = ProxyConfig {
@@ -307,39 +331,67 @@ pub const PROXY_CONFIG_G: ProxyConfig = ProxyConfig {
     certs: PROXY_G_ROOT_CERTIFICATES,
 };
 
+pub static REFLECTOR_PROVIDERS_STAGING: std::sync::LazyLock<[ReflectorProviderConfig; 2]> =
+    std::sync::LazyLock::new(|| {
+        [
+            PROXY_CONFIG_F_STAGING.reflector_provider_config(http::uri::PathAndQuery::from_static(
+                "/tls-tunnel-staging",
+            )),
+            PROXY_CONFIG_G.reflector_provider_config(http::uri::PathAndQuery::from_static(
+                "/tls-tunnel-staging",
+            )),
+        ]
+    });
+
+pub static REFLECTOR_PROVIDERS_PROD: std::sync::LazyLock<[ReflectorProviderConfig; 2]> =
+    std::sync::LazyLock::new(|| {
+        [
+            PROXY_CONFIG_F_PROD
+                .reflector_provider_config(http::uri::PathAndQuery::from_static("/tls-tunnel")),
+            PROXY_CONFIG_G
+                .reflector_provider_config(http::uri::PathAndQuery::from_static("/tls-tunnel")),
+        ]
+    });
+
 pub(crate) const ENDPOINT_PARAMS_CDSI_STAGING: EndpointParams<'static, Cdsi> = EndpointParams {
     mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_CDSI_STAGING),
     raft_config: (),
 };
 
-pub(crate) const ENDPOINT_PARAMS_SVR2_2026Q1_STAGING: EndpointParams<'static, SvrSgx> =
+pub(crate) const ENDPOINT_PARAMS_SVR2_2026Q2_PROD: EndpointParams<'static, SvrSgx> =
     EndpointParams {
-        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVR2_2026Q1_STAGING),
-        raft_config: attest::constants::RAFT_CONFIG_SVR2_2026Q1_STAGING,
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVR2_2026Q2_PROD),
+        raft_config: attest::constants::RAFT_CONFIG_SVR2_2026Q2_PROD,
     };
 
-pub(crate) const ENDPOINT_PARAMS_SVRB_2025Q3_STAGING: EndpointParams<'static, SvrSgx> =
+pub(crate) const ENDPOINT_PARAMS_SVRB_2026Q2_PROD: EndpointParams<'static, SvrSgx> =
     EndpointParams {
-        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2025Q3_STAGING),
-        raft_config: attest::constants::RAFT_CONFIG_SVRB_2025Q3_STAGING,
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2026Q2_PROD),
+        raft_config: attest::constants::RAFT_CONFIG_SVRB_2026Q2_PROD,
     };
 
-pub(crate) const ENDPOINT_PARAMS_SVRB_2026Q1_STAGING: EndpointParams<'static, SvrSgx> =
+pub(crate) const ENDPOINT_PARAMS_SVR2_2026Q3_STAGING: EndpointParams<'static, SvrSgx> =
     EndpointParams {
-        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2026Q1_STAGING),
-        raft_config: attest::constants::RAFT_CONFIG_SVRB_2026Q1_STAGING,
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVR2_2026Q3_STAGING),
+        raft_config: attest::constants::RAFT_CONFIG_SVR2_2026Q3_STAGING,
     };
 
-pub(crate) const ENDPOINT_PARAMS_SVR2_2025Q3_PROD: EndpointParams<'static, SvrSgx> =
+pub(crate) const ENDPOINT_PARAMS_SVRB_2026Q3_STAGING: EndpointParams<'static, SvrSgx> =
     EndpointParams {
-        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVR2_2025Q3_PROD),
-        raft_config: attest::constants::RAFT_CONFIG_SVR2_2025Q3_PROD,
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2026Q3_STAGING),
+        raft_config: attest::constants::RAFT_CONFIG_SVRB_2026Q3_STAGING,
     };
 
-pub(crate) const ENDPOINT_PARAMS_SVRB_2025Q3_PROD: EndpointParams<'static, SvrSgx> =
+pub(crate) const ENDPOINT_PARAMS_SVR2_2026Q3_PROD: EndpointParams<'static, SvrSgx> =
     EndpointParams {
-        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2025Q3_PROD),
-        raft_config: attest::constants::RAFT_CONFIG_SVRB_2025Q3_PROD,
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVR2_2026Q3_PROD),
+        raft_config: attest::constants::RAFT_CONFIG_SVR2_2026Q3_PROD,
+    };
+
+pub(crate) const ENDPOINT_PARAMS_SVRB_2026Q3_PROD: EndpointParams<'static, SvrSgx> =
+    EndpointParams {
+        mr_enclave: MrEnclave::new(attest::constants::ENCLAVE_ID_SVRB_2026Q3_PROD),
+        raft_config: attest::constants::RAFT_CONFIG_SVRB_2026Q3_PROD,
     };
 
 pub(crate) const ENDPOINT_PARAMS_CDSI_PROD: EndpointParams<'static, Cdsi> = EndpointParams {
@@ -392,6 +444,8 @@ pub struct DomainConfig {
 
 #[derive(Clone)]
 pub struct ConnectionConfig {
+    /// The name for the resource, to track state across connection attempts.
+    pub service: ServiceName,
     /// The domain name of the resource.
     pub hostname: &'static str,
     /// The port for the resource.
@@ -516,6 +570,7 @@ impl ConnectionConfig {
         override_nagle_algorithm: OverrideNagleAlgorithm,
     ) -> HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>> {
         let Self {
+            service: _,
             hostname,
             port,
             cert,
@@ -585,16 +640,31 @@ impl ConnectionConfig {
         &self,
         enable_domain_fronting: EnableDomainFronting,
         enforce_minimum_tls: EnforceMinimumTls,
+        expire_ed25519_root: ExpireEd25519Root,
+        expire_rsa_root: ExpireRsaRoot,
         override_nagle_algorithm: OverrideNagleAlgorithm,
     ) -> HttpsProvider<DomainFrontRouteProvider, TlsRouteProvider<DirectTcpRouteProvider>> {
+        let config = self.config_with_expired_roots(expire_ed25519_root, expire_rsa_root);
         match enforce_minimum_tls {
             EnforceMinimumTls::Yes => {
-                self.route_provider(enable_domain_fronting, override_nagle_algorithm)
+                config.route_provider(enable_domain_fronting, override_nagle_algorithm)
             }
-            EnforceMinimumTls::No => self
+            EnforceMinimumTls::No => config
                 .config_with_permissive_min_tls_version()
                 .route_provider(enable_domain_fronting, override_nagle_algorithm),
         }
+    }
+
+    pub fn config_with_expired_roots(
+        &self,
+        expire_ed25519_root: ExpireEd25519Root,
+        expire_rsa_root: ExpireRsaRoot,
+    ) -> Self {
+        let mut config = self.clone();
+        if config.cert == SIGNAL_ROOT_CERTIFICATES {
+            config.cert = RootCertificates::signal_root_certs(expire_ed25519_root, expire_rsa_root);
+        }
+        config
     }
 
     pub fn config_with_permissive_min_tls_version(&self) -> Self {
@@ -634,6 +704,19 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    pub fn reflector_provider_config(
+        &self,
+        endpoint: http::uri::PathAndQuery,
+    ) -> ReflectorProviderConfig {
+        ReflectorProviderConfig {
+            route_type: self.route_type,
+            http_host: self.http_host,
+            sni_list: self.sni_list,
+            certs: self.certs.clone(),
+            endpoint,
+        }
+    }
+
     pub fn shuffled_connection_params<R>(
         &self,
         proxy_path: &'static str,
@@ -697,7 +780,7 @@ impl From<KeyTransConfig> for PublicConfig {
             .map(|bytes| VerifyingKey::from_bytes(bytes).expect("valid auditor key material"));
         let vrf_key = VrfPublicKey::try_from(*vrf_key_material).expect("valid VRF key material");
         Self {
-            mode: DeploymentMode::ThirdPartyAuditing(VerifyingKeys::from(auditor_keys)),
+            auditor_keys: AuditorKeys::new(auditor_keys),
             signature_key,
             vrf_key,
         }
@@ -707,47 +790,82 @@ impl From<KeyTransConfig> for PublicConfig {
 const SVRB_ENV_MAX_CURRENT: usize = 3;
 const SVRB_ENV_MAX_PREVIOUS: usize = 3;
 
+/// [`AnySvrEnclaveEndpoint`], but in a way that makes [`SvrBEnv`]
+/// [unwind-safe](std::panic::UnwindSafe).
+pub type EnvEnclave<'a> =
+    dyn AnySvrEnclaveEndpoint + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'a;
+
+/// Like [`Cow`](std::borrow::Cow), but without requiring [`ToOwned`].
+pub enum EnvEnclaveEntry<'a> {
+    Borrowed(&'a EnvEnclave<'a>),
+    Owned(Box<EnvEnclave<'a>>),
+}
+
+impl<'a> AsRef<EnvEnclave<'a>> for EnvEnclaveEntry<'a> {
+    fn as_ref(&self) -> &EnvEnclave<'a> {
+        match self {
+            Self::Borrowed(e) => *e,
+            Self::Owned(e) => &**e,
+        }
+    }
+}
+
 pub struct SvrBEnv<'a> {
     // There may be differing numbers of current/previous endpoints in staging vs prod,
     // so rather than store a fixed-sized array of current/previous, we store
     // a max-sized list of Options, which are often None but can be set.
     // Thus, if staging has 2 and prod has 1, they can set [Some(foo), Some(bar), None] and
     // [Some(baz), None, None] respectively.
-    current: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_CURRENT],
-    previous: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_PREVIOUS],
+    current: [Option<EnvEnclaveEntry<'a>>; SVRB_ENV_MAX_CURRENT],
+    previous: [Option<EnvEnclaveEntry<'a>>; SVRB_ENV_MAX_PREVIOUS],
 }
 
 impl<'a> SvrBEnv<'a> {
     pub const fn new(
-        current: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_CURRENT],
-        previous: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_PREVIOUS],
+        current: [Option<EnvEnclaveEntry<'a>>; SVRB_ENV_MAX_CURRENT],
+        previous: [Option<EnvEnclaveEntry<'a>>; SVRB_ENV_MAX_PREVIOUS],
     ) -> Self {
         Self { current, previous }
     }
 
-    pub fn current(&self) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
-        self.current.iter().filter_map(|a| a.as_ref())
+    pub fn current(&self) -> impl std::iter::Iterator<Item = &EnvEnclave<'_>> {
+        self.current
+            .iter()
+            .filter_map(|a| a.as_ref().map(|a| a.as_ref()))
     }
 
-    pub fn previous(&self) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
-        self.previous.iter().filter_map(|a| a.as_ref())
+    pub fn previous(&self) -> impl std::iter::Iterator<Item = &EnvEnclave<'_>> {
+        self.previous
+            .iter()
+            .filter_map(|a| a.as_ref().map(|a| a.as_ref()))
     }
 
+    pub fn current_and_previous(&self) -> impl std::iter::Iterator<Item = &EnvEnclave<'_>> {
+        self.current().chain(self.previous())
+    }
+}
+
+pub struct Svr2Env<'a> {
+    pub current: EnclaveEndpoint<'a, SvrSgx>,
+    pub previous: Option<EnclaveEndpoint<'a, SvrSgx>>,
+}
+
+impl<'a> Svr2Env<'a> {
     pub fn current_and_previous(
         &self,
     ) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
-        self.current().chain(self.previous())
+        std::iter::once(&self.current).chain(self.previous.as_ref())
     }
 }
 
 pub struct Env<'a> {
     pub cdsi: EnclaveEndpoint<'a, Cdsi>,
-    pub svr2: EnclaveEndpoint<'a, SvrSgx>,
+    pub svr2: Svr2Env<'a>,
     pub svr_b: SvrBEnv<'a>,
     pub chat_domain_config: DomainConfig,
-    pub experimental_chat_h2_domain_config: DomainConfig,
     pub chat_ws_config: crate::chat::ws::Config,
     pub keytrans_config: KeyTransConfig,
+    pub reflector_providers: fn() -> &'static [ReflectorProviderConfig],
 }
 
 impl<'a> Env<'a> {
@@ -762,87 +880,98 @@ impl<'a> Env<'a> {
             cdsi,
             svr2,
             chat_domain_config,
-            experimental_chat_h2_domain_config,
             svr_b,
             chat_ws_config: _,
             keytrans_config: _,
+            reflector_providers: _,
         } = self;
 
         let mut result = HashMap::from_iter([
             cdsi.domain_config.static_fallback(rng.as_mut()),
-            svr2.domain_config.static_fallback(rng.as_mut()),
             chat_domain_config.static_fallback(rng.as_mut()),
-            experimental_chat_h2_domain_config.static_fallback(rng.as_mut()),
         ]);
-        result.extend(
-            svr_b.current_and_previous().map(|enclave_endpoint| {
-                enclave_endpoint.domain_config.static_fallback(rng.as_mut())
-            }),
-        );
+        let svr_endpoints = svr_b
+            .current_and_previous()
+            .chain(svr2.current_and_previous().map(|a| a as &EnvEnclave<'_>));
+        result.extend(svr_endpoints.map(|enclave_endpoint| {
+            enclave_endpoint
+                .domain_config()
+                .static_fallback(rng.as_mut())
+        }));
         result
     }
 }
 
 pub const STAGING: Env<'static> = Env {
     chat_domain_config: DOMAIN_CONFIG_CHAT_STAGING,
-    experimental_chat_h2_domain_config: DOMAIN_CONFIG_EXPERIMENTAL_CHAT_H2_STAGING,
     chat_ws_config: RECOMMENDED_CHAT_WS_CONFIG,
     cdsi: EnclaveEndpoint {
         domain_config: DOMAIN_CONFIG_CDSI_STAGING,
         ws_config: RECOMMENDED_WS_CONFIG,
         params: ENDPOINT_PARAMS_CDSI_STAGING,
     },
-    svr2: EnclaveEndpoint {
-        domain_config: DOMAIN_CONFIG_SVR2_STAGING,
-        ws_config: RECOMMENDED_WS_CONFIG,
-        params: ENDPOINT_PARAMS_SVR2_2026Q1_STAGING,
+    svr2: Svr2Env {
+        current: EnclaveEndpoint {
+            domain_config: DOMAIN_CONFIG_SVR2_STAGING,
+            ws_config: RECOMMENDED_WS_CONFIG,
+            params: ENDPOINT_PARAMS_SVR2_2026Q3_STAGING,
+        },
+        previous: None,
     },
     svr_b: SvrBEnv {
         current: [
-            Some(EnclaveEndpoint {
+            Some(EnvEnclaveEntry::Borrowed(&EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_STAGING,
                 ws_config: RECOMMENDED_WS_CONFIG,
-                params: ENDPOINT_PARAMS_SVRB_2026Q1_STAGING,
-            }),
-            Some(EnclaveEndpoint {
-                domain_config: DOMAIN_CONFIG_SVRB_STAGING,
-                ws_config: RECOMMENDED_WS_CONFIG,
-                params: ENDPOINT_PARAMS_SVRB_2025Q3_STAGING,
-            }),
+                params: ENDPOINT_PARAMS_SVRB_2026Q3_STAGING,
+            })),
+            None,
             None,
         ],
         previous: [None, None, None],
     },
     keytrans_config: KEYTRANS_CONFIG_STAGING,
+    reflector_providers: || &*REFLECTOR_PROVIDERS_STAGING,
 };
 
 pub const PROD: Env<'static> = Env {
     chat_domain_config: DOMAIN_CONFIG_CHAT,
-    experimental_chat_h2_domain_config: DOMAIN_CONFIG_EXPERIMENTAL_CHAT_H2,
     chat_ws_config: RECOMMENDED_CHAT_WS_CONFIG,
     cdsi: EnclaveEndpoint {
         domain_config: DOMAIN_CONFIG_CDSI,
         ws_config: RECOMMENDED_WS_CONFIG,
         params: ENDPOINT_PARAMS_CDSI_PROD,
     },
-    svr2: EnclaveEndpoint {
-        domain_config: DOMAIN_CONFIG_SVR2,
-        ws_config: RECOMMENDED_WS_CONFIG,
-        params: ENDPOINT_PARAMS_SVR2_2025Q3_PROD,
+    svr2: Svr2Env {
+        current: EnclaveEndpoint {
+            domain_config: DOMAIN_CONFIG_SVR2,
+            ws_config: RECOMMENDED_WS_CONFIG,
+            params: ENDPOINT_PARAMS_SVR2_2026Q3_PROD,
+        },
+        previous: Some(EnclaveEndpoint {
+            domain_config: DOMAIN_CONFIG_SVR2,
+            ws_config: RECOMMENDED_WS_CONFIG,
+            params: ENDPOINT_PARAMS_SVR2_2026Q2_PROD,
+        }),
     },
     svr_b: SvrBEnv {
         current: [
-            Some(EnclaveEndpoint {
+            Some(EnvEnclaveEntry::Borrowed(&EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_PROD,
                 ws_config: RECOMMENDED_WS_CONFIG,
-                params: ENDPOINT_PARAMS_SVRB_2025Q3_PROD,
-            }),
-            None,
+                params: ENDPOINT_PARAMS_SVRB_2026Q3_PROD,
+            })),
+            Some(EnvEnclaveEntry::Borrowed(&EnclaveEndpoint {
+                domain_config: DOMAIN_CONFIG_SVRB_PROD,
+                ws_config: RECOMMENDED_WS_CONFIG,
+                params: ENDPOINT_PARAMS_SVRB_2026Q2_PROD,
+            })),
             None,
         ],
         previous: [None, None, None],
     },
     keytrans_config: KEYTRANS_CONFIG_PROD,
+    reflector_providers: || &*REFLECTOR_PROVIDERS_PROD,
 };
 
 pub mod constants {
@@ -868,6 +997,23 @@ mod test {
     use test_case::test_matrix;
 
     use super::*;
+
+    /// The SVR2 bridge derives pin hash salts by looking up each endpoint's
+    /// group id in `attest`'s own enclave-to-raft-config map, which is
+    /// maintained separately from the endpoints defined here. An endpoint
+    /// missing from that map would panic at runtime.
+    #[test_matrix([&PROD, &STAGING])]
+    fn svr2_endpoints_have_known_group_id(env: &Env<'static>) {
+        for endpoint in env.svr2.current_and_previous() {
+            let mr_enclave = endpoint.params.mr_enclave.as_ref();
+            assert_eq!(
+                attest::svr2::lookup_groupid(mr_enclave),
+                Some(endpoint.params.raft_config.group_id),
+                "group id mismatch for SVR2 enclave {}",
+                hex::encode(mr_enclave),
+            );
+        }
+    }
 
     #[test_matrix([&DOMAIN_CONFIG_CHAT, &DOMAIN_CONFIG_CHAT_STAGING])]
     fn chat_has_confirmation_header(config: &DomainConfig) {
@@ -930,6 +1076,7 @@ mod test {
     ) {
         const PORT: NonZeroU16 = nonzero!(123u16);
         const CONNECT_CONFIG: ConnectionConfig = ConnectionConfig {
+            service: ServiceName("service"),
             hostname: "host",
             port: PORT,
             cert: RootCertificates::Native,
@@ -962,7 +1109,7 @@ mod test {
             },
             override_nagle_algorithm,
         );
-        let routes = route_provider.routes(&FakeContext::new()).collect_vec();
+        let routes = route_provider.routes(&mut FakeContext::new()).collect_vec();
 
         let expected_direct_route = HttpsTlsRoute {
             fragment: HttpRouteFragment {

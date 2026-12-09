@@ -1,5 +1,3 @@
-> **📣 If you were previously using libsignal from Maven or Gradle, our repository location has changed with the 0.86.6 release. See below for more information.**
-
 # Overview
 
 libsignal contains platform-agnostic APIs used by the official Signal clients and servers, exposed
@@ -46,14 +44,15 @@ increases to the minimum supported tools versions.
 ### Toolchain Installation
 
 To build anything in this repository you must have [Rust](https://rust-lang.org) installed, as well
-as recent versions of Clang, libclang, [CMake](https://cmake.org), Make, protoc, Python (3.9+), and git.
+as recent versions of Clang, libclang, [CMake](https://cmake.org), Make, protoc, Python (3.11+),
+and git.
 
 #### Linux/Debian
 
 On a Debian-like system, you can get these extra dependencies through `apt`:
 
 ```shell
-$ apt-get install clang libclang-dev cmake make protobuf-compiler python3 git
+$ apt-get install clang libclang-dev cmake make protobuf-compiler libprotobuf-dev python3 git
 ```
 
 #### macOS
@@ -68,7 +67,7 @@ $ bin/mac_setup.sh
 
 ### First Build and Test
 
-The build currently uses a specific version of the Rust nightly compiler, which
+The build currently uses a specific version of the Rust stable compiler, which
 will be downloaded automatically by cargo. To build and test the basic protocol
 libraries:
 
@@ -81,19 +80,17 @@ $ cargo test
 
 ### Additional Rust Tools
 
-The basic tools above should get you set up for most libsignal Rust development. 
+The basic tools above should get you set up for most libsignal Rust development.
 
-Eventually, you may find that you need some additional Rust tools like `cbindgen` to modify the bridges to the 
-client libraries or `taplo` for code formatting. 
+Eventually, you may find that you need some additional Rust tools like `taplo` for code formatting.
 
 You should always install any Rust tools you need that may affect the build from cargo rather than from your system
 package manager (e.g. `apt` or `brew`). Package managers sometimes contain outdated versions of these tools that can break
-the build with incompatibility issues (especially cbindgen).
+the build with incompatibility issues.
 
 To install the main Rust extra dependencies matching the versions we use, you can run the following commands:
 
 ```shell
-$ cargo +stable install --version "$(cat .cbindgen-version)" --locked cbindgen
 $ cargo +stable install --version "$(cat acknowledgments/cargo-about-version)" --locked cargo-about
 $ cargo +stable install --version "$(cat .taplo-cli-version)" --locked taplo-cli
 $ cargo +stable install cargo-fuzz
@@ -108,12 +105,12 @@ the Android NDK/SDK, and add the Android targets to the Rust compiler, using
 
 ```rustup target add armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android```
 
-Our officially supported JDK version for Android builds is JDK 17, so be sure to install e.g. OpenJDK 17, and then point JAVA_HOME to it.
+Our officially supported JDK version for Android builds is JDK 21, so be sure to install e.g. OpenJDK 21, and then point JAVA_HOME to it.
 
 You can easily do this on macOS via:
 
 ```shell
-export JAVA_HOME=$(/usr/libexec/java_home -v 17)
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 ```
 
 On Linux, the way you do this varies by distribution. For Debian based distributions like Ubuntu, you can use:
@@ -144,8 +141,8 @@ $ cd java
 $ make
 ```
 
-When exposing new APIs to Java, you will need to run `rust/bridge/jni/bin/gen_java_decl.py` in
-addition to rebuilding. This requires installing the `cbindgen` Rust tool, as detailed above. 
+When exposing new APIs to Java, you will need to run `cargo run -p libsignal-jni-native_kt` (or
+`just generate-jni`) in addition to rebuilding.
 
 ### Use as a library
 
@@ -169,12 +166,12 @@ Older builds were published to [Maven Central](https://central.sonatype.org) ins
 
 When building for Android you need *both* libsignal-android and libsignal-client, but the Windows
 and macOS libraries in libsignal-client won't automatically be excluded from your final app. You can
-explicitly exclude them using `packagingOptions`:
+explicitly exclude them using `packaging`:
 
 ```
 android {
   // ...
-  packagingOptions {
+  packaging {
     resources {
       excludes += setOf("libsignal_jni*.dylib", "signal_jni*.dll")
     }
@@ -185,6 +182,12 @@ android {
 
 You can additionally exclude `libsignal_jni_testing.so` if you do not plan to use any of the APIs
 intended for client testing.
+
+### Testing a local build with Signal-Android
+
+The Signal-Android gradle.properties file has a commented-out line to include libsignal as part of the build. Uncomment that and adjust the path; optionally, you can restrict the architectures you want to build for by adding `androidArchs=aarch64` to *libsignal's* gradle.properties. (The set of recognized architectures is in java/build_jni.sh.) If you're using an IDE, you'll need to re-import the Gradle structure at this point. When you're done, revert the changes to the Android app's gradle.properties and re-import once more.
+
+Note that this does not import the *Rust* parts of the project into the IDE. Doing that in a multi-language IDE like IDEA is possible, but finicky; as of 2025 the most reliable way to do it is to open the Android project first, add the libsignal repo root directory as a Rust project second (only including the top-level directory), and only then make the changes to gradle.properties.
 
 
 ## Swift
@@ -197,20 +200,21 @@ To learn about the Swift build process see [``swift/README.md``](swift/)
 You'll need Node installed to build. If you have [nvm][], you can run `nvm use` to select an
 appropriate version automatically.
 
-We use `npm` as our package manager, and a Python script to control building the Rust library, accessible as `npm run build`.
+We use `pnpm` as our package manager, and a Python script to control building the Rust library, accessible as `pnpm run build`.
 
 ```shell
 $ cd node
 $ nvm use
-$ npm install
-$ npm run build
-$ npm run tsc
-$ npm run test
+$ npm install -g pnpm  # or use `npx pnpm`
+$ pnpm install
+$ pnpm run build
+$ pnpm run tsc
+$ pnpm run test
 ```
 
-When testing changes locally, you can use `npm run build` to do an incremental rebuild of the Rust library. Alternately, `npm run build-with-debug-level-logs` will rebuild without filtering out debug- and verbose-level logs.
+When testing changes locally, you can use `pnpm run build` to do an incremental rebuild of the Rust library. Alternately, `pnpm run build-with-debug-level-logs` will rebuild without filtering out debug- and verbose-level logs.
 
-When exposing new APIs to Node, you will need to run `rust/bridge/node/bin/gen_ts_decl.py` in
+When exposing new APIs to Node, you will need to run `just generate-node` in
 addition to rebuilding.
 
 [nvm]: https://github.com/nvm-sh/nvm
@@ -219,8 +223,14 @@ addition to rebuilding.
 
 Signal publishes the NPM package `@signalapp/libsignal-client` for its own use, including native
 libraries for Windows, macOS, and Debian-flavored Linux. Both x64 and arm64 builds are included for
-all three platforms, but the arm64 builds for Windows and Linux are considered experimental, since
-there are no official builds of Signal for those architectures.
+all three platforms.
+
+To use the client testing APIs, set `LIBSIGNAL_TESTING=1` in your environment. If you are packaging
+an app for distribution, you may want to omit the client testing libraries in testing/prebuilds.
+
+### Testing a local build with Signal-Desktop
+
+After running all the build commands above, adjust the `@signalapp/libsignal-client` dependency in the Desktop app's package.json to "link:path/to/libsignal/node" and run `pnpm install`. When you're done, revert the changes to package.json and run `pnpm install` again.
 
 
 # Contributions

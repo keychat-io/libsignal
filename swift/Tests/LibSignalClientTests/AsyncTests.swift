@@ -10,14 +10,6 @@
 import SignalFfi
 import XCTest
 
-extension SignalCPromiseMutPointerTestingHandleType: LibSignalClient.PromiseStruct {
-    public typealias Result = SignalMutPointerTestingHandleType
-}
-
-extension SignalCPromiseMutPointerOtherTestingHandleType: LibSignalClient.PromiseStruct {
-    public typealias Result = SignalMutPointerOtherTestingHandleType
-}
-
 extension SignalFfi.SignalMutPointerTestingHandleType: LibSignalClient.SignalMutPointer {
     public typealias ConstPointer = SignalConstPointerTestingHandleType
 
@@ -85,8 +77,7 @@ extension SignalFfi.SignalConstPointerTestingFutureCancellationCounter: LibSigna
 }
 
 private final class CancelCounter: NativeHandleOwner<SignalMutPointerTestingFutureCancellationCounter>,
-    @unchecked
-    Sendable
+    @unchecked Sendable
 {
     public convenience init(initialValue: UInt8 = 0) {
         let out = failOnError {

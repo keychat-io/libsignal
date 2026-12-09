@@ -14,7 +14,9 @@ use crate::certs::RootCertificates;
 use crate::dns::DnsResolver;
 use crate::errors::TransportConnectError;
 use crate::host::Host;
-use crate::route::{Connector, DirectOrProxyMode, TcpRoute, TlsRouteFragment};
+use crate::route::{
+    ConnectionProxyConfig, Connector, DirectOrProxyMode, TcpRoute, TlsRouteFragment,
+};
 #[cfg(feature = "dev-util")]
 #[allow(unused_imports)]
 use crate::utils::development_only_enable_nss_standard_debug_interop;
@@ -33,14 +35,19 @@ pub type TcpStream = tokio::net::TcpStream;
 #[derive(Clone, Debug)]
 pub struct TcpSslConnector {
     dns_resolver: DnsResolver,
-    proxy_mode: Result<DirectOrProxyMode, InvalidProxyConfig>,
+    /// The proxy the user explicitly configured, or its absence/invalidity.
+    /// This always takes precedence over the reflector.
+    explicit_proxy: Result<DirectOrProxyMode, InvalidProxyConfig>,
+    /// The reflector proxy. This only takes effect when no explicit proxy is configured.
+    reflector: Option<ConnectionProxyConfig>,
 }
 
 impl TcpSslConnector {
     pub fn new_direct(dns_resolver: DnsResolver) -> Self {
         Self {
             dns_resolver,
-            proxy_mode: Ok(DirectOrProxyMode::DirectOnly),
+            explicit_proxy: Ok(DirectOrProxyMode::DirectOnly),
+            reflector: None,
         }
     }
 
@@ -49,15 +56,35 @@ impl TcpSslConnector {
     }
 
     pub fn set_proxy_mode(&mut self, proxy_mode: DirectOrProxyMode) {
-        self.proxy_mode = Ok(proxy_mode);
+        self.explicit_proxy = Ok(proxy_mode);
     }
 
     pub fn set_invalid(&mut self) {
-        self.proxy_mode = Err(InvalidProxyConfig)
+        self.explicit_proxy = Err(InvalidProxyConfig)
     }
 
-    pub fn proxy(&self) -> Result<&DirectOrProxyMode, InvalidProxyConfig> {
-        self.proxy_mode.as_ref().map_err(InvalidProxyConfig::clone)
+    /// Sets (or clears, with `None`) the reflector proxy.
+    ///
+    /// This is independent of the explicit proxy: it only takes effect once the
+    /// user has no explicit proxy configured.
+    pub fn set_reflector(&mut self, reflector: Option<ConnectionProxyConfig>) {
+        self.reflector = reflector;
+    }
+
+    /// The effective proxy mode, combining the explicit proxy and the
+    /// reflector proxy.
+    ///
+    /// Precedence is: an explicit user proxy (or invalid state) wins; otherwise,
+    /// if a reflector proxy is configured, fall back to the reflector;
+    /// otherwise connect directly.
+    pub fn proxy(&self) -> Result<DirectOrProxyMode, InvalidProxyConfig> {
+        match (&self.explicit_proxy, &self.reflector) {
+            (Err(e), _) => Err(e.clone()),
+            (Ok(DirectOrProxyMode::DirectOnly), Some(fallback)) => {
+                Ok(DirectOrProxyMode::DirectThenProxy(fallback.clone()))
+            }
+            (Ok(mode), _) => Ok(mode.clone()),
+        }
     }
 }
 
@@ -68,11 +95,7 @@ impl TryFrom<&TcpSslConnector> for DirectOrProxyMode {
     type Error = InvalidProxyConfig;
 
     fn try_from(value: &TcpSslConnector) -> Result<Self, Self::Error> {
-        let TcpSslConnector {
-            dns_resolver: _,
-            proxy_mode,
-        } = value;
-        proxy_mode.clone()
+        value.proxy()
     }
 }
 
@@ -188,18 +211,20 @@ fn ssl_config(
     alpn: Option<Alpn>,
     min_required_tls_version: Option<boring_signal::ssl::SslVersion>,
 ) -> Result<ConnectConfiguration, TransportConnectError> {
-    let mut ssl = SslConnector::builder(SslMethod::tls_client())?;
+    let mut ssl = SslConnector::builder(SslMethod::tls())?;
     certs.apply_to_connector(&mut ssl, host)?;
     if let Some(alpn) = alpn {
         ssl.set_alpn_protos(alpn.length_prefixed())?;
     }
     ssl.set_min_proto_version(min_required_tls_version)?;
 
-    // This is the BoringSSL kVerifySignatureAlgorithms list with SHA-1 removed
-    //   and ed25519 added at the top of the preference order.
-    // See: https://github.com/google/boringssl/blob/13526b337f4d30d6303d9f51825c61519a2b1af1/ssl/extensions.cc#L287
+    // This is just Chrome's verify list, with ed25519 inserted after the ML-DSA ones.
+    // https://chromium.googlesource.com/chromium/src/+/refs/heads/main/net/socket/ssl_client_socket_impl.cc
     // We can't be any more specific because of the fallback proxies.
     ssl.set_verify_algorithm_prefs(&[
+        SslSignatureAlgorithm::ML_DSA_44,
+        SslSignatureAlgorithm::ML_DSA_65,
+        SslSignatureAlgorithm::ML_DSA_87,
         SslSignatureAlgorithm::ED25519,
         SslSignatureAlgorithm::ECDSA_SECP256R1_SHA256,
         SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256,
@@ -210,6 +235,10 @@ fn ssl_config(
         SslSignatureAlgorithm::RSA_PSS_RSAE_SHA512,
         SslSignatureAlgorithm::RSA_PKCS1_SHA512,
     ])?;
+
+    // This is the BoringSSL default group list, without the P256_KYBER768_DRAFT00 that boring-rs
+    // patches in. As in above, we also can't be any more specific because of the fallback proxies.
+    ssl.set_curves_list("X25519MLKEM768:X25519:P-256:P-384")?;
 
     // Uncomment and build with the feature "dev-util" to enable NSS-standard
     //   debugging support for e.g. Wireshark.
@@ -277,18 +306,13 @@ pub(crate) mod testutil {
     /// `supported_alpn_encoded` should be a concatenation ([`concat_bytes!`]) of
     /// [`Alpn::length_prefixed`] values. The complicated generics come from hyper's
     /// `serve_connection` APIs.
-    pub(crate) fn localhost_https_server_with_custom_service<T, B>(
+    pub(crate) fn localhost_https_server_with_custom_service<T>(
         supported_alpn_encoded: &'static [u8],
         service: T,
     ) -> (SocketAddr, impl Future<Output = ()>)
     where
-        T: hyper::service::Service<
-                http::Request<hyper::body::Incoming>,
-                Response = http::Response<B>,
-                Future: Send + 'static,
-                Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-            > + Clone,
-        B: hyper::body::Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+        T: hyper::service::HttpService<hyper::body::Incoming, Future: Send + 'static> + Clone,
+        T::ResBody: hyper::body::Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
             + Send
             + 'static,
     {
@@ -326,7 +350,7 @@ pub(crate) mod testutil {
                     .expect("can accept an incoming connection");
 
                 let mut tls_acceptor = boring_signal::ssl::SslAcceptor::mozilla_modern(
-                    boring_signal::ssl::SslMethod::tls_server(),
+                    boring_signal::ssl::SslMethod::tls(),
                 )
                 .expect("can build");
                 tls_acceptor
@@ -531,9 +555,10 @@ mod test {
 
         assert_matches!(
             err,
-            TransportConnectError::SslFailedHandshake(FailedHandshakeReason::Cert(
-                X509VerifyError::DEPTH_ZERO_SELF_SIGNED_CERT
-            ))
+            TransportConnectError::SslFailedHandshake(FailedHandshakeReason::Cert {
+                error: X509VerifyError::DEPTH_ZERO_SELF_SIGNED_CERT,
+                cert_hashes: _,
+            })
         );
     }
 }

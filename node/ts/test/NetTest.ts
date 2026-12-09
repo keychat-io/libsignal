@@ -7,6 +7,7 @@ import { assert, config, expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import sinon from 'sinon';
 import sinonChai from 'sinon-chai';
+import type { Bytes } from '@signalapp/types';
 import { fail } from 'node:assert';
 import { Buffer } from 'node:buffer';
 
@@ -17,7 +18,6 @@ import { ErrorCode, LibSignalErrorBase } from '../Errors.js';
 import {
   AuthenticatedChatConnection,
   buildHttpRequest,
-  BuildVariant,
   ChatConnection,
   ChatServerMessageAck,
   ChatServiceListener,
@@ -261,6 +261,28 @@ describe('chat service api', () => {
       port: undefined,
     });
 
+    // Non-ASCII username and password
+    expect(
+      Net.proxyOptionsFromUrl('schm://ユーザ:パス@host.example')
+    ).deep.equals({
+      scheme: 'schm',
+      host: 'host.example',
+      username: 'ユーザ',
+      password: 'パス',
+      port: undefined,
+    });
+    expect(
+      Net.proxyOptionsFromUrl(
+        'schm://%E3%83%A6%E3%83%BC%E3%82%B6:%E3%83%91%E3%82%B9@host.example'
+      )
+    ).deep.equals({
+      scheme: 'schm',
+      host: 'host.example',
+      username: 'ユーザ',
+      password: 'パス',
+      port: undefined,
+    });
+
     // Empty "fields" get dropped by Node's URL parser.
     expect(Net.proxyOptionsFromUrl('schm://host.example:')).deep.equals({
       scheme: 'schm',
@@ -341,21 +363,6 @@ describe('chat service api', () => {
       await connectChatUnauthenticated(net);
     }).timeout(10000);
 
-    it('can connect unauthenticated over H2', async function () {
-      if (!process.env.LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS) {
-        this.skip();
-      }
-      const net = new Net({
-        env: Environment.Production,
-        userAgent: userAgent,
-      });
-      net.setRemoteConfig(
-        new Map([['useH2ForUnauthChat', 'true']]),
-        BuildVariant.Beta
-      );
-      await connectChatUnauthenticated(net);
-    }).timeout(10000);
-
     it('can preconnect and then connect authenticated (partly)', async function () {
       if (!process.env.LIBSIGNAL_TESTING_RUN_NONHERMETIC_TESTS) {
         this.skip();
@@ -371,11 +378,17 @@ describe('chat service api', () => {
         // you can check the log lines for: "[authenticated] using preconnection".
         // We have to use an authenticated connection because that's the only one that's allowed to
         // use preconnects.
-        await net.connectAuthenticatedChat('', '', true, {
-          onIncomingMessage: sinon.stub(),
-          onConnectionInterrupted: sinon.stub(),
-          onQueueEmpty: sinon.stub(),
-        });
+        // Use a syntactically valid but non-existent ACI so the server rejects the credentials.
+        await net.connectAuthenticatedChat(
+          '90c979fd-eab4-4a08-b6da-69dedeab9b29.1',
+          'password',
+          true,
+          {
+            onIncomingMessage: sinon.stub(),
+            onConnectionInterrupted: sinon.stub(),
+            onQueueEmpty: sinon.stub(),
+          }
+        );
         assert.fail('should not have managed to authenticate');
       } catch (e) {
         assert.instanceOf(e, LibSignalErrorBase);
@@ -489,11 +502,14 @@ describe('chat service api', () => {
         onIncomingMessage: sinon.stub(),
         onQueueEmpty: sinon.stub(),
         onReceivedAlerts: sinon.stub(),
+        onServerTimestamp: sinon.stub(),
         onConnectionInterrupted: sinon.stub(),
       };
 
       // We have to set this up ahead of time because the callback is scheduled as part of the
       // connect action.
+      const receivedServerTimestamp = new CompletablePromise();
+      listener.onServerTimestamp.callsFake(receivedServerTimestamp.resolve);
       const receivedAlerts = new CompletablePromise();
       listener.onReceivedAlerts.callsFake(receivedAlerts.resolve);
 
@@ -501,7 +517,13 @@ describe('chat service api', () => {
       const [_chat, fakeRemote] = AuthenticatedChatConnection.fakeConnect(
         tokio,
         listener,
+        [],
         ['UPPERcase', 'lowercase']
+      );
+
+      await receivedServerTimestamp.done();
+      expect(listener.onServerTimestamp).to.have.been.calledOnceWithExactly(
+        500 // This value is hardcoded in fake.rs.
       );
 
       await receivedAlerts.done();
@@ -511,7 +533,7 @@ describe('chat service api', () => {
 
       // a helper function to check that the message has been passed to the listener
       async function check(
-        serverRequest: Uint8Array,
+        serverRequest: Bytes,
         expectedMethod: sinon.SinonStub,
         expectedArguments: unknown[]
       ) {
@@ -543,7 +565,7 @@ describe('chat service api', () => {
     it('messages arrive in order', async () => {
       const listener: ChatServiceListener = {
         onIncomingMessage(
-          _envelope: Uint8Array,
+          _envelope: Bytes,
           _timestamp: number,
           _ack: ChatServerMessageAck
         ): void {
@@ -566,7 +588,7 @@ describe('chat service api', () => {
       );
 
       const completable = new CompletablePromise();
-      const callsToMake: Buffer[] = [
+      const callsToMake: Buffer<ArrayBuffer>[] = [
         INCOMING_MESSAGE_1,
         EMPTY_QUEUE,
         INVALID_MESSAGE,
@@ -617,7 +639,7 @@ describe('chat service api', () => {
       const connectionInterruptedReasons: (object | null)[] = [];
       const listener: ChatServiceListener = {
         onIncomingMessage(
-          _envelope: Uint8Array,
+          _envelope: Bytes,
           _timestamp: number,
           _ack: ChatServerMessageAck
         ): void {
@@ -760,10 +782,7 @@ describe('chat service api', () => {
           recordCall('onReceivedAddress', address);
           ack.send(200);
         },
-        onReceivedEnvelope(
-          envelope: Uint8Array,
-          ack: ChatServerMessageAck
-        ): void {
+        onReceivedEnvelope(envelope: Bytes, ack: ChatServerMessageAck): void {
           recordCall('onReceivedEnvelope', envelope);
           ack.send(200);
         },
@@ -778,7 +797,7 @@ describe('chat service api', () => {
       );
 
       const completable = new CompletablePromise();
-      const callsToMake: Buffer[] = [
+      const callsToMake: Buffer<ArrayBuffer>[] = [
         PUT_ADDRESS,
         INVALID_MESSAGE,
         PUT_ENVELOPE,

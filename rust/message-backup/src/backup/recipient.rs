@@ -51,12 +51,18 @@ pub enum RecipientError {
     MissingIdentityKey(proto::contact::IdentityState),
     /// Contact.nickname is present but empty
     NicknameIsPresentButEmpty,
+    /// Contact.sharedName is present but empty
+    SharedNameIsPresentButEmpty,
     /// distribution destination has invalid UUID
     InvalidDistributionId,
     /// invalid group: {0}
     InvalidGroup(#[from] GroupError),
     /// contact has neither an ACI, nor a PNI, nor an e164
     ContactHasNoIdentifiers,
+    /// contact has a blockedAtTimestamp but is not blocked
+    BlockedAtWithoutBlocked,
+    /// contact has a hiddenAtTimestamp but is visible
+    HiddenAtWithoutHidden,
     /// contact has a PNI but no e164
     #[allow(dead_code)] // See the commented-out use site in this file.
     PniWithoutE164,
@@ -90,7 +96,7 @@ pub enum RecipientError {
     InvalidTimestamp(#[from] TimestampError),
 }
 
-/// Data kept in-memory from a [`proto::Recipient`] for [`ValidateOnly`] mode.
+/// Data kept in-memory from a [`proto::Recipient`] for [`ValidateOnly`](crate::ValidateOnly) mode.
 ///
 /// This is intentionally the minimal amount of data required to validate later frames.
 ///
@@ -116,6 +122,14 @@ pub enum MinimalRecipientData {
     CallLink {
         root_key: CallLinkRootKey,
     },
+    DeletedContact,
+}
+
+impl MinimalRecipientData {
+    /// Returns true iff `self` is the Self recipient.
+    pub fn is_self(&self) -> bool {
+        matches!(self, Self::Self_)
+    }
 }
 
 /// Minimal information about the recipient in a [`proto::Chat`].
@@ -178,7 +192,8 @@ impl TryFrom<&MinimalRecipientData> for ChatRecipientKind {
             MinimalRecipientData::Self_ => Self::Self_,
             MinimalRecipientData::ReleaseNotes => Self::ReleaseNotes,
             kind @ (MinimalRecipientData::DistributionList { .. }
-            | MinimalRecipientData::CallLink { .. }) => return Err(*kind.as_ref()),
+            | MinimalRecipientData::CallLink { .. }
+            | MinimalRecipientData::DeletedContact) => return Err(*kind.as_ref()),
         })
     }
 }
@@ -227,7 +242,7 @@ impl AsRef<MinimalRecipientData> for MinimalRecipientData {
     }
 }
 
-/// Data kept in-memory from a [`proto::Recipient`] for [`Store`] mode.
+/// Data kept in-memory from a [`proto::Recipient`] for [`Store`](crate::Store) mode.
 ///
 /// This keeps the full data in memory behind a [`Arc`] so it can be cheaply
 /// cloned when referenced by later frames.
@@ -251,6 +266,7 @@ pub enum Destination<R> {
     Self_(SelfData),
     ReleaseNotes,
     CallLink(CallLink),
+    DeletedContact,
 }
 
 /// Represents a phone number in E.164 format.
@@ -298,8 +314,12 @@ pub struct ContactData {
     pub registration: Registration,
     pub e164: Option<E164>,
     pub blocked: bool,
+    // `None` when unblocked, or when the block time is unknown.
+    pub blocked_at: Option<Timestamp>,
     #[serde_as(as = "serialize::EnumAsString")]
     pub visibility: proto::contact::Visibility,
+    // `None` when visible, or when the hide time is unknown.
+    pub hidden_at: Option<Timestamp>,
     pub profile_sharing: bool,
     pub profile_given_name: Option<String>,
     pub profile_family_name: Option<String>,
@@ -313,8 +333,10 @@ pub struct ContactData {
     pub system_given_name: String,
     pub system_family_name: String,
     pub system_nickname: String,
+    pub shared_name: Option<ContactName>,
     #[serde_as(as = "Option<serialize::EnumAsString>")]
     pub avatar_color: Option<proto::AvatarColor>,
+    pub key_transparency_data: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -322,6 +344,29 @@ pub struct ContactData {
 pub struct ContactName {
     pub given_name: String,
     pub family_name: String,
+}
+
+pub struct EmptyContactName;
+
+impl TryFrom<proto::contact::Name> for ContactName {
+    type Error = EmptyContactName;
+
+    fn try_from(value: proto::contact::Name) -> Result<Self, Self::Error> {
+        let proto::contact::Name {
+            given,
+            family,
+            special_fields: _,
+        } = value;
+
+        if given.is_empty() && family.is_empty() {
+            return Err(EmptyContactName);
+        }
+
+        Ok(ContactName {
+            given_name: given,
+            family_name: family,
+        })
+    }
 }
 
 #[serde_as]
@@ -375,6 +420,7 @@ impl AsRef<DestinationKind> for MinimalRecipientData {
             Self::Self_ => &DestinationKind::Self_,
             Self::ReleaseNotes => &DestinationKind::ReleaseNotes,
             Self::CallLink { .. } => &DestinationKind::CallLink,
+            Self::DeletedContact => &DestinationKind::DeletedContact,
         }
     }
 }
@@ -413,6 +459,7 @@ impl<R> From<Destination<R>> for MinimalRecipientData {
             Destination::Self_(_) => Self::Self_,
             Destination::ReleaseNotes => Self::ReleaseNotes,
             Destination::CallLink(CallLink { root_key, .. }) => Self::CallLink { root_key },
+            Destination::DeletedContact => Self::DeletedContact,
         }
     }
 }
@@ -466,6 +513,7 @@ impl<R> AsRef<DestinationKind> for Destination<R> {
             Destination::Self_(_) => &DestinationKind::Self_,
             Destination::ReleaseNotes => &DestinationKind::ReleaseNotes,
             Destination::CallLink(_) => &DestinationKind::CallLink,
+            Destination::DeletedContact => &DestinationKind::DeletedContact,
         }
     }
 }
@@ -507,6 +555,9 @@ impl<R: Clone, C: LookupPair<RecipientId, MinimalRecipientData, R> + ReportUnusu
             RecipientDestination::CallLink(call_link) => {
                 Destination::CallLink(call_link.try_into_with(context)?)
             }
+            RecipientDestination::DeletedContact(proto::DeletedContact { special_fields: _ }) => {
+                Destination::DeletedContact
+            }
         })
     }
 }
@@ -521,7 +572,10 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
             username,
             e164,
             blocked,
+            blockedAtTimestamp,
             visibility,
+            hiddenAtTimestamp,
+            keyTransparencyData,
             registration,
             profileSharing,
             profileGivenName,
@@ -530,6 +584,7 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
             identityKey,
             identityState,
             nickname,
+            sharedName,
             note,
             systemGivenName,
             systemFamilyName,
@@ -595,10 +650,28 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
             | proto::contact::Visibility::HIDDEN_MESSAGE_REQUEST) => v,
         };
 
+        // A zero value means the hide time is unknown (or the contact is visible).
+        let hidden_at = NonZeroU64::new(hiddenAtTimestamp);
+        if hidden_at.is_some_and(|_| visibility == proto::contact::Visibility::VISIBLE) {
+            return Err(RecipientError::HiddenAtWithoutHidden);
+        }
+        let hidden_at = hidden_at
+            .map(|u| Timestamp::from_millis(u.get(), "Contact.hiddenAtTimestamp", context))
+            .transpose()?;
+
         let e164 = e164
             .map(E164::try_from)
             .transpose()
             .map_err(|_| RecipientError::InvalidE164)?;
+
+        // A zero value means the block time is unknown (or the contact is not blocked).
+        let blocked_at = NonZeroU64::new(blockedAtTimestamp);
+        if blocked_at.is_some() && !blocked {
+            return Err(RecipientError::BlockedAtWithoutBlocked);
+        }
+        let blocked_at = blocked_at
+            .map(|u| Timestamp::from_millis(u.get(), "Contact.blockedAtTimestamp", context))
+            .transpose()?;
 
         match (&aci, &pni, &e164) {
             (None, None, None) => Err(RecipientError::ContactHasNoIdentifiers),
@@ -627,22 +700,15 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
 
         let nickname = nickname
             .into_option()
-            .map(
-                |proto::contact::Name {
-                     given,
-                     family,
-                     special_fields: _,
-                 }| {
-                    if given.is_empty() && family.is_empty() {
-                        return Err(RecipientError::NicknameIsPresentButEmpty);
-                    }
-                    Ok(ContactName {
-                        given_name: given,
-                        family_name: family,
-                    })
-                },
-            )
-            .transpose()?;
+            .map(ContactName::try_from)
+            .transpose()
+            .map_err(|_| RecipientError::NicknameIsPresentButEmpty)?;
+
+        let shared_name = sharedName
+            .into_option()
+            .map(ContactName::try_from)
+            .transpose()
+            .map_err(|_| RecipientError::SharedNameIsPresentButEmpty)?;
 
         // The color is allowed to be unset.
         let avatar_color = avatarColor.map(|v| v.enum_value_or_default());
@@ -655,7 +721,9 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
             username,
             e164,
             blocked,
+            blocked_at,
             visibility,
+            hidden_at,
             profile_sharing: profileSharing,
             profile_given_name: profileGivenName,
             profile_family_name: profileFamilyName,
@@ -667,7 +735,9 @@ impl<C: ReportUnusualTimestamp> TryIntoWith<ContactData, C> for proto::Contact {
             system_given_name: systemGivenName,
             system_family_name: systemFamilyName,
             system_nickname: systemNickname,
+            shared_name,
             avatar_color,
+            key_transparency_data: keyTransparencyData,
         })
     }
 }
@@ -739,7 +809,8 @@ impl<R: Clone, C: LookupPair<RecipientId, MinimalRecipientData, R> + ReportUnusu
                             | MinimalRecipientData::DistributionList { .. }
                             | MinimalRecipientData::Self_
                             | MinimalRecipientData::ReleaseNotes
-                            | MinimalRecipientData::CallLink { .. } => {
+                            | MinimalRecipientData::CallLink { .. }
+                            | MinimalRecipientData::DeletedContact => {
                                 Err(RecipientError::DistributionListMemberWrongKind(
                                     id,
                                     *recipient_data.as_ref(),
@@ -855,6 +926,12 @@ mod test {
                     ..Default::default()
                 })
                 .into(),
+                sharedName: Some(proto::contact::Name {
+                    given: "GivenSharedName".to_owned(),
+                    family: "FamilySharedName".to_owned(),
+                    ..Default::default()
+                })
+                .into(),
                 systemGivenName: "GivenSystemName".to_owned(),
                 systemFamilyName: "FamilySystemName".to_owned(),
                 systemNickname: "SystemNickName".to_owned(),
@@ -893,7 +970,9 @@ mod test {
                 username: Some("example.1234".to_owned()),
                 e164: Some(proto::Contact::TEST_E164),
                 blocked: false,
+                blocked_at: None,
                 visibility: proto::contact::Visibility::VISIBLE,
+                hidden_at: None,
                 profile_sharing: false,
                 profile_given_name: Some("GivenName".to_owned()),
                 profile_family_name: Some("FamilyName".to_owned()),
@@ -909,8 +988,13 @@ mod test {
                 system_given_name: "GivenSystemName".to_owned(),
                 system_family_name: "FamilySystemName".to_owned(),
                 system_nickname: "SystemNickName".to_owned(),
+                shared_name: Some(ContactName {
+                    given_name: "GivenSharedName".to_owned(),
+                    family_name: "FamilySharedName".to_owned(),
+                }),
                 note: "nb".into(),
                 avatar_color: None,
+                key_transparency_data: None,
             }
         }
     }
@@ -996,6 +1080,26 @@ mod test {
     #[test_case(|x| x.nickname.as_mut().unwrap().given = "".into() => Ok(()); "no nickname given name")]
     #[test_case(|x| x.nickname.as_mut().unwrap().family = "".into() => Ok(()); "no nickname family name")]
     #[test_case(|x| x.nickname = Some(Default::default()).into() => Err(RecipientError::NicknameIsPresentButEmpty); "no nickname given or family name")]
+    #[test_case(|x| x.sharedName = None.into() => Ok(()); "no shared name")]
+    #[test_case(|x| x.sharedName.as_mut().unwrap().given = "".into() => Ok(()); "no shared name given name")]
+    #[test_case(|x| x.sharedName.as_mut().unwrap().family = "".into() => Ok(()); "no shared name family name")]
+    #[test_case(|x| x.sharedName = Some(Default::default()).into() => Err(RecipientError::SharedNameIsPresentButEmpty); "no shared name given or family name")]
+    #[test_case(|x| {x.blocked = true; x.blockedAtTimestamp = 1000} => Ok(()); "blocked with blockedAtTimestamp")]
+    #[test_case(|x| x.blocked = true => Ok(()); "blocked without blockedAtTimestamp")]
+    #[test_case(|x| x.blockedAtTimestamp = 1000 => Err(RecipientError::BlockedAtWithoutBlocked); "blockedAtTimestamp without blocked")]
+    // The blocked/blockedAtTimestamp consistency check runs before the timestamp is validated.
+    #[test_case(|x| x.blockedAtTimestamp = MillisecondsSinceEpoch::FAR_FUTURE.0 => Err(RecipientError::BlockedAtWithoutBlocked); "invalid blockedAtTimestamp without blocked")]
+    #[test_case(|x| {x.visibility = proto::contact::Visibility::HIDDEN.into(); x.hiddenAtTimestamp = 1000} => Ok(()); "hidden with hiddenAtTimestamp")]
+    #[test_case(|x| {x.visibility = proto::contact::Visibility::HIDDEN_MESSAGE_REQUEST.into(); x.hiddenAtTimestamp = 1000} => Ok(()); "hidden message request with hiddenAtTimestamp")]
+    #[test_case(|x| x.visibility = proto::contact::Visibility::HIDDEN.into() => Ok(()); "hidden without hiddenAtTimestamp")]
+    #[test_case(|x| x.hiddenAtTimestamp = 1000 => Err(RecipientError::HiddenAtWithoutHidden); "hiddenAtTimestamp without hidden")]
+    // An unrecognized visibility is treated the same as the default (VISIBLE).
+    #[test_case(|x| {x.visibility = EnumOrUnknown::default(); x.hiddenAtTimestamp = 1000} => Err(RecipientError::HiddenAtWithoutHidden); "default (or unrecognized) visibility with hiddenAtTimestamp")]
+    #[test_case(|x| {x.visibility = EnumOrUnknown::from_i32(99); x.hiddenAtTimestamp = 1000} => Err(RecipientError::HiddenAtWithoutHidden); "unrecognized visibility with hiddenAtTimestamp")]
+    #[test_case(|x| x.visibility = EnumOrUnknown::from_i32(99) => Ok(()); "unrecognized visibility without hiddenAtTimestamp")]
+    #[test_case(|x| {x.visibility = proto::contact::Visibility::HIDDEN.into(); x.hiddenAtTimestamp = MillisecondsSinceEpoch::FAR_FUTURE.0} => Err(RecipientError::InvalidTimestamp(TimestampError("Contact.hiddenAtTimestamp", MillisecondsSinceEpoch::FAR_FUTURE.0))); "invalid hiddenAtTimestamp")]
+    // The visibility/hiddenAtTimestamp consistency check runs before the timestamp is validated.
+    #[test_case(|x| x.hiddenAtTimestamp = MillisecondsSinceEpoch::FAR_FUTURE.0 => Err(RecipientError::HiddenAtWithoutHidden); "invalid hiddenAtTimestamp without hidden")]
     fn destination_contact(modifier: fn(&mut proto::Contact)) -> Result<(), RecipientError> {
         let mut contact = proto::Contact::test_data();
         modifier(&mut contact);
@@ -1023,6 +1127,11 @@ mod test {
 
     #[test_case(|x| x.masterKey = vec![] => Err(RecipientError::InvalidGroup(GroupError::InvalidMasterKey)); "invalid master key")]
     #[test_case(|x| x.storySendMode = Default::default() => Ok(()); "default story send mode")]
+    #[test_case(|x| {x.blocked = true; x.blockedAtTimestamp = 1000} => Ok(()); "blocked with blockedAtTimestamp")]
+    #[test_case(|x| x.blocked = true => Ok(()); "blocked without blockedAtTimestamp")]
+    #[test_case(|x| x.blockedAtTimestamp = 1000 => Err(RecipientError::InvalidGroup(GroupError::BlockedAtWithoutBlocked)); "blockedAtTimestamp without blocked")]
+    // The blocked/blockedAtTimestamp consistency check runs before the timestamp is validated.
+    #[test_case(|x| x.blockedAtTimestamp = MillisecondsSinceEpoch::FAR_FUTURE.0 => Err(RecipientError::InvalidGroup(GroupError::BlockedAtWithoutBlocked)); "invalid blockedAtTimestamp without blocked")]
     fn destination_group(modifier: fn(&mut proto::Group)) -> Result<(), RecipientError> {
         let mut group = proto::Group::test_data();
         modifier(&mut group);
@@ -1080,6 +1189,11 @@ mod test {
         |x| x.mut_distributionList().memberRecipientIds.push(TestContext::SELF_ID.0) =>
         Err(RecipientError::DistributionListMemberWrongKind(TestContext::SELF_ID, DestinationKind::Self_));
         "member_is_not_a_contact"
+    )]
+    #[test_case(
+        |x| x.mut_distributionList().memberRecipientIds.push(TestContext::DELETED_CONTACT_ID.0) =>
+        Err(RecipientError::DistributionListMemberWrongKind(TestContext::DELETED_CONTACT_ID, DestinationKind::DeletedContact));
+        "member_is_deleted_contact"
     )]
     #[test_case(
         |x| x.mut_distributionList().memberRecipientIds.push(TestContext::E164_ONLY_ID.0) =>

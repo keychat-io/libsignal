@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use futures_util::FutureExt;
 use libsignal_protocol::*;
+use libsignal_protocol_test_support::archive_active_session;
 use rand::rngs::OsRng;
 use rand::{CryptoRng, Rng, TryRngCore as _};
 
@@ -31,12 +32,14 @@ pub fn test_in_memory_protocol_store() -> Result<InMemSignalProtocolStore, Signa
 pub async fn encrypt(
     store: &mut InMemSignalProtocolStore,
     remote_address: &ProtocolAddress,
+    local_address: &ProtocolAddress,
     msg: &str,
 ) -> Result<CiphertextMessage, SignalProtocolError> {
     let mut csprng = OsRng.unwrap_err();
     message_encrypt(
         msg.as_bytes(),
         remote_address,
+        local_address,
         &mut store.session_store,
         &mut store.identity_store,
         SystemTime::now(),
@@ -48,12 +51,14 @@ pub async fn encrypt(
 pub async fn decrypt(
     store: &mut InMemSignalProtocolStore,
     remote_address: &ProtocolAddress,
+    local_address: &ProtocolAddress,
     msg: &CiphertextMessage,
 ) -> Result<Vec<u8>, SignalProtocolError> {
     let mut csprng = OsRng.unwrap_err();
     message_decrypt(
         msg,
         remote_address,
+        local_address,
         &mut store.session_store,
         &mut store.identity_store,
         &mut store.pre_key_store,
@@ -63,6 +68,53 @@ pub async fn decrypt(
     )
     .await
 }
+
+pub async fn initiate(
+    store: &mut InMemSignalProtocolStore,
+    remote_address: &ProtocolAddress,
+    local_address: &ProtocolAddress,
+    bundle: &PreKeyBundle,
+) -> Result<(), SignalProtocolError> {
+    initiate_at(
+        store,
+        remote_address,
+        local_address,
+        bundle,
+        SystemTime::now(),
+    )
+    .await
+}
+
+pub async fn initiate_at(
+    store: &mut InMemSignalProtocolStore,
+    remote_address: &ProtocolAddress,
+    local_address: &ProtocolAddress,
+    bundle: &PreKeyBundle,
+    now: SystemTime,
+) -> Result<(), SignalProtocolError> {
+    let mut csprng = OsRng.unwrap_err();
+    initiate_session(
+        remote_address,
+        local_address,
+        &mut store.session_store,
+        &mut store.identity_store,
+        bundle,
+        now,
+        &mut csprng,
+    )
+    .await
+}
+
+pub async fn archive_active(
+    store: &mut InMemSignalProtocolStore,
+    remote_address: &ProtocolAddress,
+) -> Result<(), SignalProtocolError> {
+    archive_active_session(remote_address, &mut store.session_store).await
+}
+
+// used by tests/session.rs but not the benches that also include this module
+#[allow(unused_imports)]
+pub use libsignal_protocol_test_support::deserialize_ciphertext;
 
 pub async fn create_pre_key_bundle<R: Rng + CryptoRng>(
     store: &mut dyn ProtocolStore,
@@ -158,6 +210,8 @@ pub fn initialize_sessions_v4() -> Result<(SessionRecord, SessionRecord), Signal
         bob_base_key.public_key,
         bob_ephemeral_key.public_key,
         bob_kyber_key.public_key.clone(),
+        // Alice and Bob identities won't be equal (with high probability)
+        false,
     );
 
     let alice_session = initialize_alice_session_record(&alice_params, &mut csprng)?;
@@ -173,14 +227,14 @@ pub fn initialize_sessions_v4() -> Result<(SessionRecord, SessionRecord), Signal
         bob_identity,
         bob_base_key,
         None,
-        bob_ephemeral_key,
         bob_kyber_key,
         *alice_identity.identity_key(),
         alice_base_key.public_key,
         &kyber_ciphertext,
+        false,
     );
 
-    let bob_session = initialize_bob_session_record(&bob_params)?;
+    let bob_session = initialize_bob_session_record(&bob_params, &bob_ephemeral_key)?;
 
     Ok((alice_session, bob_session))
 }

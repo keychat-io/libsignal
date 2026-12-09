@@ -11,6 +11,8 @@ import org.signal.libsignal.internal.CalledFromNative;
 import org.signal.libsignal.internal.Native;
 import org.signal.libsignal.internal.NativeHandleGuard;
 import org.signal.libsignal.protocol.ServiceId;
+import org.signal.libsignal.usernames.UsernameHash;
+import org.signal.libsignal.zkgroup.InvalidInputException;
 
 public class RegisterAccountResponse extends NativeHandleGuard.SimpleOwner {
   public static record BadgeEntitlement(String id, boolean visible, Duration expiration) {
@@ -46,15 +48,23 @@ public class RegisterAccountResponse extends NativeHandleGuard.SimpleOwner {
   }
 
   public ServiceId.Aci getAci() {
-    return (ServiceId.Aci) this.getIdentity(ServiceId.Kind.ACI);
+    return new ServiceId.Aci(guardedMap(Native::RegisterAccountResponse_GetAci));
   }
 
+  /** Returns {@code null} for an account with no phone number. */
   public ServiceId.Pni getPni() {
-    return (ServiceId.Pni) this.getIdentity(ServiceId.Kind.PNI);
+    UUID pni = guardedMap(Native::RegisterAccountResponse_GetPni);
+    return pni == null ? null : new ServiceId.Pni(pni);
   }
 
+  /** Returns {@code null} for an account with no phone number. */
   public String getNumber() {
     return guardedMap(Native::RegisterAccountResponse_GetNumber);
+  }
+
+  /** Returns {@code null} for an account with a phone number. */
+  public byte[] getAuthCredentialSalt() {
+    return guardedMap(Native::RegisterAccountResponse_GetAuthCredentialSalt);
   }
 
   public boolean isReregistration() {
@@ -65,24 +75,21 @@ public class RegisterAccountResponse extends NativeHandleGuard.SimpleOwner {
     return guardedMap(Native::RegisterAccountResponse_GetStorageCapable);
   }
 
-  public byte[] getUsernameHash() {
-    return guardedMap(Native::RegisterAccountResponse_GetUsernameHash);
+  /** The hash of the account's current username, or {@code null} if the account has no username. */
+  public UsernameHash getUsernameHash() {
+    byte[] hash = guardedMap(Native::RegisterAccountResponse_GetUsernameHash);
+    if (hash == null) {
+      return null;
+    }
+    try {
+      return new UsernameHash(hash);
+    } catch (InvalidInputException e) {
+      // The server only ever stores 32-byte username hashes.
+      throw new AssertionError(e);
+    }
   }
 
   public UUID getUsernameLinkHandle() {
     return guardedMap(Native::RegisterAccountResponse_GetUsernameLinkHandle);
-  }
-
-  private ServiceId getIdentity(ServiceId.Kind kind) {
-    try {
-      return ServiceId.parseFromFixedWidthBinary(
-          guardedMap(
-              nativeHandle ->
-                  Native.RegisterAccountResponse_GetIdentity(nativeHandle, kind.ordinal())));
-
-    } catch (ServiceId.InvalidServiceIdException e) {
-      // This is prevented by the Rust side.
-      return null;
-    }
   }
 }

@@ -24,25 +24,30 @@
 
 mod consts;
 mod crypto;
+mod double_ratchet;
 pub mod error;
 mod fingerprint;
 mod group_cipher;
+mod handshake;
 mod identity_key;
 pub mod incremental_mac;
 pub mod kem;
+pub mod pqxdh;
 mod proto;
 mod protocol;
 mod ratchet;
 mod sealed_sender;
 mod sender_keys;
 mod session;
-mod session_cipher;
+mod session_management;
 mod state;
 mod storage;
+mod tahini;
 mod timestamp;
+mod triple_ratchet;
 
 use error::Result;
-pub use error::SignalProtocolError;
+pub use error::{SessionNotFound, SignalProtocolError};
 pub use fingerprint::{
     DisplayableFingerprint, Error as FingerprintError, Fingerprint, ScannableFingerprint,
 };
@@ -71,9 +76,10 @@ pub use sealed_sender::{
     sealed_sender_encrypt, sealed_sender_encrypt_from_usmc, sealed_sender_multi_recipient_encrypt,
 };
 pub use sender_keys::SenderKeyRecord;
-pub use session::{process_prekey, process_prekey_bundle};
-pub use session_cipher::{
-    message_decrypt, message_decrypt_prekey, message_decrypt_signal, message_encrypt,
+pub use session::process_prekey_bundle;
+pub use session_management::{
+    PreKeyDecryptResult, initiate_session, message_decrypt, message_decrypt_prekey,
+    message_decrypt_signal, message_encrypt,
 };
 pub use state::{
     GenericSignedPreKey, KyberPreKeyId, KyberPreKeyRecord, PreKeyBundle, PreKeyBundleContent,

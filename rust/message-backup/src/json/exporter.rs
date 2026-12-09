@@ -9,11 +9,13 @@ use futures::executor::block_on;
 use futures::io::Cursor;
 use itertools::Itertools as _;
 use protobuf::Message as _;
-use serde_json::Value as JsonValue;
 
 use crate::backup::{self, Purpose};
+use crate::json::sanitize::Sanitizer;
 use crate::parse::VarintDelimitedReader;
 use crate::proto::backup as proto;
+use crate::unknown::VisitUnknownFieldsExt as _;
+use crate::visit::Visit as _;
 use crate::{Error, FoundUnknownField};
 
 /// Streaming exporter that converts backups into newline-delimited JSON objects.
@@ -40,23 +42,21 @@ impl JsonExporter {
             None
         };
 
-        let json = parse_backup_info_json(backup_info)?;
+        let mut sanitized_backup_info =
+            proto::BackupInfo::parse_from_bytes(backup_info).map_err(Error::InvalidProtobuf)?;
+        sanitized_backup_info.accept(&mut Sanitizer);
+        let sanitized_bytes = sanitized_backup_info
+            .write_to_bytes()
+            .map_err(Error::InvalidProtobuf)?;
 
-        let output = render_json_lines(std::iter::once(&json))?;
-
-        match output.as_slice() {
-            [line] => Ok((Self { validator }, line.clone())),
-            _ => Err(Error::Parse(io::Error::new(
-                ErrorKind::InvalidData,
-                "expected exactly one line for backup info",
-            ))),
-        }
+        let line = parse_backup_info_json(&sanitized_bytes)?;
+        Ok((Self { validator }, line))
     }
 
     /// Converts a batch of frames into JSON lines.
     ///
-    /// If semantic validation fails for a frame, the corresponding result contains the rendered
-    /// line alongside the validation error instead of aborting the entire batch.
+    /// If rendering or semantic validation fails for a frame, the corresponding result contains
+    /// the rendered line if available alongside the error instead of aborting the entire batch.
     pub fn export_frames(&mut self, frames: &[u8]) -> Result<Vec<FrameExportResult>, Error> {
         let mut reader = VarintDelimitedReader::new(Cursor::new(frames));
         let validator = &mut self.validator;
@@ -65,50 +65,63 @@ impl JsonExporter {
             let mut results = Vec::new();
 
             while let Some(frame) = reader.read_next().await.map_err(Error::Parse)? {
-                let proto_frame =
+                let frame =
                     proto::Frame::parse_from_bytes(&frame).map_err(Error::InvalidProtobuf)?;
 
-                let (sanitized_bytes, line) = match sanitize_frame(proto_frame) {
-                    Some(frame) => {
-                        let sanitized_bytes =
-                            frame.write_to_bytes().map_err(Error::InvalidProtobuf)?;
-
-                        let json_value = backup::frame_to_json_value(&sanitized_bytes)
-                            .map_err(convert_to_json_error_to_lib_error)?;
-                        let line = render_json_lines(std::iter::once(&json_value))?
-                            .into_iter()
-                            .next()
-                            .expect("render_json_lines returns exactly one line per input");
-
-                        (Some(sanitized_bytes), Some(line))
-                    }
-                    None => (None, None),
-                };
-
-                let validation_error = match (validator.as_mut(), sanitized_bytes) {
-                    (Some(validator), Some(sanitized_bytes)) => {
-                        match validator.parse_and_add_frame(&sanitized_bytes, |_| {}) {
-                            Ok(unknown_fields) if unknown_fields.is_empty() => None,
-                            Ok(unknown_fields) => {
-                                // Since our export is already "best-effort", we allow unknown fields to
-                                // appear in the exported data, but synthesize an error message for
-                                // them.
-                                Some(Error::Parse(io::Error::other(
-                                    unknown_fields
-                                        .into_iter()
-                                        .map(FoundUnknownField::in_frame(results.len()))
-                                        .join("; "),
-                                )))
-                            }
-                            Err(error) => Some(error),
+                // Validate original content, before sanitization strips fields the
+                // validator requires (such as profile keys).
+                let validation_error = validator.as_mut().and_then(|validator| {
+                    let unknown_fields = frame.collect_unknown_fields();
+                    match validator.add_frame(frame.clone()) {
+                        Ok(()) if unknown_fields.is_empty() => None,
+                        Ok(()) => {
+                            // Since our export is already "best-effort", we allow unknown fields to
+                            // appear in the exported data, but synthesize an error message for
+                            // them.
+                            Some(Error::Parse(io::Error::other(
+                                unknown_fields
+                                    .into_iter()
+                                    .map(FoundUnknownField::in_frame(results.len()))
+                                    .join("; "),
+                            )))
                         }
+                        Err(error) => Some(error.into()),
                     }
-                    (_, _) => None,
+                });
+
+                let frame_index = results.len();
+
+                let mut frame = frame;
+                frame.accept(&mut Sanitizer);
+                if frame.item.is_none() {
+                    // Drop any frames whose item has been filtered out.
+                    results.push(FrameExportResult {
+                        line: None,
+                        validation_error,
+                    });
+                    continue;
+                }
+
+                let sanitized_bytes = frame.write_to_bytes().map_err(Error::InvalidProtobuf)?;
+
+                // Rendering to JSON can fail on frames that are still valid enough to
+                // be safely sanitized and checked with the validator (e.g. a frame with
+                // an unknown enum value), so treat render errors as per-frame rather than
+                // aborting the whole export.
+                let (line, render_error) = match backup::frame_to_json_string(&sanitized_bytes) {
+                    Ok(line) => (Some(line), None),
+                    Err(error) => (
+                        None,
+                        Some(frame_render_error(
+                            frame_index,
+                            convert_to_json_error_to_lib_error(error),
+                        )),
+                    ),
                 };
 
                 results.push(FrameExportResult {
                     line,
-                    validation_error,
+                    validation_error: combine_frame_errors(render_error, validation_error),
                 });
             }
 
@@ -128,67 +141,38 @@ impl JsonExporter {
 
 fn convert_to_json_error_to_lib_error(error: backup::ConvertToJsonError) -> Error {
     match error {
-        backup::ConvertToJsonError::ProtoEncode(err) => Error::InvalidProtobuf(err),
-        backup::ConvertToJsonError::Io(err) => Error::Parse(err),
-        backup::ConvertToJsonError::ProtoJsonPrint(err) => {
-            Error::Parse(io::Error::new(ErrorKind::InvalidData, err.to_string()))
+        backup::ConvertToJsonError::ProtoDecode(err) => {
+            Error::InvalidProtobuf(protobuf::Error::from(std::io::Error::from(err)))
         }
+        backup::ConvertToJsonError::Io(err) => Error::Parse(err),
         backup::ConvertToJsonError::Json(err) => {
             Error::Parse(io::Error::new(ErrorKind::InvalidData, err.to_string()))
         }
     }
 }
 
-fn parse_backup_info_json(bytes: &[u8]) -> Result<JsonValue, Error> {
-    backup::backup_info_to_json_value(bytes).map_err(convert_to_json_error_to_lib_error)
+fn frame_render_error(frame_index: usize, error: Error) -> Error {
+    Error::Parse(io::Error::new(
+        ErrorKind::InvalidData,
+        format!("in frame {frame_index}, failed to render JSON: {error}"),
+    ))
 }
 
-fn render_json_lines<'a>(
-    items: impl IntoIterator<Item = &'a JsonValue>,
-) -> Result<Vec<String>, Error> {
-    items
-        .into_iter()
-        .map(|value| {
-            serde_json::to_string(value).map_err(|err| {
-                Error::Parse(io::Error::new(ErrorKind::InvalidData, err.to_string()))
-            })
-        })
-        .collect()
-}
-
-fn sanitize_frame(mut frame: proto::Frame) -> Option<proto::Frame> {
-    match frame.item.take() {
-        Some(proto::frame::Item::ChatItem(chat_item)) => {
-            sanitize_chat_item(chat_item).map(|sanitized_chat_item| {
-                frame.item = Some(proto::frame::Item::ChatItem(sanitized_chat_item));
-                frame
-            })
-        }
-        Some(item) => {
-            frame.item = Some(item);
-            Some(frame)
-        }
-        None => Some(frame),
+fn combine_frame_errors(
+    render_error: Option<Error>,
+    validation_error: Option<Error>,
+) -> Option<Error> {
+    match (render_error, validation_error) {
+        (None, None) => None,
+        (Some(error), None) | (None, Some(error)) => Some(error),
+        (Some(render_error), Some(validation_error)) => Some(Error::Parse(io::Error::other(
+            format!("{render_error}; {validation_error}"),
+        ))),
     }
 }
 
-fn sanitize_chat_item(mut chat_item: proto::ChatItem) -> Option<proto::ChatItem> {
-    if chat_item.expiresInMs.is_some() {
-        return None;
-    }
-
-    if let Some(proto::chat_item::Item::ViewOnceMessage(view_once)) = chat_item.item.as_mut() {
-        view_once.attachment.clear();
-    }
-
-    let sanitized_revisions: Vec<_> = chat_item
-        .revisions
-        .into_iter()
-        .filter_map(sanitize_chat_item)
-        .collect();
-    chat_item.revisions = sanitized_revisions;
-
-    Some(chat_item)
+fn parse_backup_info_json(bytes: &[u8]) -> Result<String, Error> {
+    backup::backup_info_to_json_string(bytes).map_err(convert_to_json_error_to_lib_error)
 }
 
 #[cfg(test)]
@@ -196,8 +180,7 @@ mod tests {
     use std::path::Path;
 
     use assert_matches::assert_matches;
-    use protobuf::{CodedInputStream, Message as _, MessageField};
-    use serde_json::json;
+    use protobuf::{CodedInputStream, MessageField};
 
     use super::*;
     use crate::proto::backup as proto;
@@ -239,7 +222,8 @@ mod tests {
         let (mut exporter, _) =
             JsonExporter::new(&sample_backup_info_bytes(), false).expect("should succeed");
 
-        let frame = proto::Frame::new();
+        let mut frame = proto::Frame::new();
+        frame.set_recipient(proto::Recipient::test_data());
         let frames = encode_frame(frame);
 
         let chunk = exporter
@@ -310,8 +294,8 @@ mod tests {
             "filtered frame should not render JSON output"
         );
         assert!(
-            result.validation_error.is_none(),
-            "there should be no validation error from the filtered frame, because the sanitizer ran on it before validation"
+            result.validation_error.is_some(),
+            "errors are still reported on filtered frames, even if they are discarded by the caller",
         );
     }
 
@@ -399,8 +383,13 @@ mod tests {
         let (mut exporter, _) =
             JsonExporter::new(&sample_backup_info_bytes(), true).expect("should succeed");
 
-        let mut call_link = proto::CallLink::test_data();
-        call_link.restrictions = protobuf::EnumOrUnknown::from_i32(50);
+        let call_link = proto::CallLink::test_data();
+        // Our previous library, protobuf-json-mapping, allowed this by printing the integer rather
+        // than the enum's name. However, our current one, pbjson, errors out. This is not an
+        // important use case for us at this time, but here's how we would test it if we switch
+        // libraries again.
+        //
+        // call_link.restrictions = protobuf::EnumOrUnknown::from_i32(50);
 
         let mut recipient = proto::Recipient::new();
         recipient.id = 10;
@@ -428,22 +417,61 @@ mod tests {
                 r#"{"recipient":{"#,
                 r#""id":"10","#,
                 r#""callLink":{"#,
-                r#""rootKey":"UlJSUlJSUlJSUlJSUlJSUg==","#,
-                r#""adminKey":"QQ==","#,
-                // Note this integer here for the unknown enum...
-                r#""restrictions":50,"#,
-                r#""expirationMs":"1702944000000","#,
-                r#""epoch":"RUVFRQ==""#,
-                r#"}}}"# // ...and no representation at all of the top-level unknown field.
+                r#""restrictions":"NONE","#,
+                r#""expirationMs":"1702944000000""#,
+                r#"}}}"# // Note no representation at all of the top-level unknown field (not ideal, but reasonable).
             )
         );
         let io_error = assert_matches!(validation_error, Some(Error::Parse(e)) => e);
         assert_eq!(
             io_error.to_string(),
-            concat!(
-                "in frame 0, item.recipient.destination.call_link.restrictions has unknown enum value 50; ",
-                "in frame 0, item.recipient has unknown field with tag 60"
-            )
+            "in frame 0, item.recipient has unknown field with tag 60"
+        );
+    }
+
+    #[test]
+    fn export_frames_reports_rendering_error_without_aborting_batch() {
+        let (mut exporter, _) =
+            JsonExporter::new(&sample_backup_info_bytes(), false).expect("should succeed");
+
+        let mut call_link = proto::CallLink::test_data();
+        call_link.restrictions = protobuf::EnumOrUnknown::from_i32(50);
+
+        let mut recipient = proto::Recipient::new();
+        recipient.id = 10;
+        recipient.set_callLink(call_link);
+
+        let mut invalid_frame = proto::Frame::new();
+        invalid_frame.set_recipient(recipient);
+
+        let mut valid_frame = proto::Frame::new();
+        valid_frame.set_recipient(proto::Recipient::test_data());
+
+        let mut frames = encode_frame(invalid_frame);
+        frames.extend(encode_frame(valid_frame));
+
+        let results = exporter
+            .export_frames(&frames)
+            .expect("render failures should stay per-frame");
+
+        assert_eq!(results.len(), 2);
+
+        let first_result = &results[0];
+        assert!(first_result.line.is_none());
+        let first_error = assert_matches!(
+            first_result.validation_error.as_ref(),
+            Some(Error::Parse(error)) => error
+        );
+        assert_eq!(
+            first_error.to_string(),
+            "in frame 0, failed to render JSON: Invalid variant 50"
+        );
+
+        let second_result = &results[1];
+        assert!(second_result.validation_error.is_none());
+        assert_eq!(
+            second_result.line.as_deref(),
+            Some(r#"{"recipient":{"id":"1111111111","self":{}}}"#)
         );
     }
 
@@ -465,16 +493,6 @@ mod tests {
             .expect_err("validation should fail without frames");
 
         assert_matches!(err, Error::BackupCompletion(_) | Error::NoFrames);
-    }
-
-    #[test]
-    fn render_json_lines_emits_single_line_per_value() {
-        let values = [json!({"a": 1}), json!({"b": 2})];
-        let output = render_json_lines(values.iter()).expect("format succeeds");
-
-        assert_eq!(output.len(), 2);
-        assert_eq!(output[0], r#"{"a":1}"#);
-        assert_eq!(output[1], r#"{"b":2}"#);
     }
 
     #[test]

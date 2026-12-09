@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
-use curve25519_dalek_signal::scalar::Scalar;
+use curve25519_dalek::scalar::Scalar;
 use partial_default::PartialDefault;
 use serde::{Deserialize, Serialize};
 use zkcredential::attributes::PublicAttribute;
@@ -71,7 +71,7 @@ impl Timestamp {
 
     #[inline]
     pub const fn is_day_aligned(&self) -> bool {
-        self.0 % SECONDS_PER_DAY == 0
+        self.0.is_multiple_of(SECONDS_PER_DAY)
     }
 
     #[inline]

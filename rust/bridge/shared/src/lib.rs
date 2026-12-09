@@ -9,15 +9,15 @@
 #[cfg(not(any(feature = "ffi", feature = "jni", feature = "node")))]
 compile_error!("Feature \"ffi\", \"jni\", or \"node\" must be enabled for this crate.");
 
+#[cfg(feature = "ffi")]
+pub use libsignal_bridge_types::ffi;
 pub use libsignal_bridge_types::support::IllegalArgumentError;
 pub use libsignal_bridge_types::{
     bridge_as_handle, bridge_deserialize, bridge_fixed_length_serializable_fns, bridge_get,
     bridge_handle_fns, bridge_serializable_handle_fns, describe_panic, io,
 };
-#[cfg(feature = "ffi")]
-pub use libsignal_bridge_types::{ffi, ffi_arg_type, ffi_result_type};
 #[cfg(feature = "jni")]
-pub use libsignal_bridge_types::{jni, jni_arg_type, jni_args, jni_result_type, jni_signature};
+pub use libsignal_bridge_types::{jni, jni_args};
 #[cfg(feature = "node")]
 pub use libsignal_bridge_types::{node, node_register};
 
@@ -40,15 +40,14 @@ pub mod net;
 
 mod account_keys;
 
-// Desktop does not use SVR
-#[cfg(any(feature = "jni", feature = "ffi"))]
 mod svr2;
 
 pub mod incremental_mac;
 pub mod message_backup;
+pub mod provisioning;
 pub mod usernames;
 
 #[cfg(feature = "signal-media")]
 pub mod media;
 
-pub(crate) mod support;
+pub mod support;

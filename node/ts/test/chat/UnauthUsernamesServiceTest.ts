@@ -6,25 +6,38 @@
 import { assert, config, expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import { Buffer } from 'node:buffer';
-import * as uuid from 'uuid';
 
 import * as Native from '../../Native.js';
+import * as NativeNice from '../../NativeNice.js';
 import * as util from '../util.js';
 import { TokioAsyncContext, UnauthUsernamesService } from '../../net.js';
-import { connectUnauth } from './ServiceTestUtils.js';
+import { connectUnauth, defineTestGrpcCases } from './ServiceTestUtils.js';
 import { ErrorCode, LibSignalErrorBase } from '../../Errors.js';
 import { Aci } from '../../Address.js';
+import * as uuid from '../../uuid.js';
 
 use(chaiAsPromised);
 
 util.initLogger();
 config.truncateThreshold = 0;
 
+const EXPECTED_USERNAME = 'moxie.01';
+const ENCRYPTED_USERNAME =
+  'kj5ah-VbEgjpfJsNt-Wto2H626DRmJSVpYPy0yPOXA8kiSFkBCD8ysFlJ-Z3MhiAnt_R3Nm7ZY0W5fiRDLVbhaE2z-KO2xdf5NcVbkewCzhvveecS3hHskDp1aSfbvwTZNNGPmAuKWvJ1MPdHzsF0w';
+const ENCRYPTED_USERNAME_ENTROPY = Buffer.from(
+  '4302c613c092a51c5394becffeb6f697300a605348e93f03c3db95e0b03d28f1',
+  'hex'
+);
+
 describe('UnauthUsernamesService', () => {
   describe('lookUpUsernameHash', () => {
+    const grpcOverrides = ['AccountsAnonymousLookupUsernameHash'];
     it('can look up hashes', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const hash = Uint8Array.of(1, 2, 3, 4);
       const responseFuture = chat.lookUpUsernameHash({ hash });
@@ -56,7 +69,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can look up unknown hashes', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const hash = Uint8Array.of(1, 2, 3, 4);
       const responseFuture = chat.lookUpUsernameHash({ hash });
@@ -77,44 +93,12 @@ describe('UnauthUsernamesService', () => {
       assert.isNull(responseFromServer);
     });
 
-    it('can handle challenge errors', async () => {
-      const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
-
-      const hash = Uint8Array.of(1, 2, 3, 4);
-      const responseFuture = chat.lookUpUsernameHash({ hash });
-
-      const request = await fakeRemote.assertReceiveIncomingRequest();
-
-      expect(request.verb).to.eq('GET');
-      expect(request.path).to.eq(
-        `/v1/accounts/username_hash/${Buffer.from(hash).toString('base64url')}`
-      );
-
-      fakeRemote.sendReplyTo(request, {
-        status: 428,
-        message: 'Precondition Required',
-        headers: ['content-type: application/json'],
-        body: Buffer.from(
-          JSON.stringify({
-            token: 'not-legal-tender',
-            options: ['pushChallenge'],
-          })
-        ),
-      });
-
-      await expect(responseFuture)
-        .to.eventually.be.rejectedWith(LibSignalErrorBase)
-        .and.deep.include({
-          code: ErrorCode.RateLimitChallengeError,
-          token: 'not-legal-tender',
-          options: new Set(['pushChallenge']),
-        });
-    });
-
     it('can handle server errors', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const hash = Uint8Array.of(1, 2, 3, 4);
       const responseFuture = chat.lookUpUsernameHash({ hash });
@@ -140,17 +124,13 @@ describe('UnauthUsernamesService', () => {
   });
 
   describe('lookUpUsernameLink', () => {
-    const EXPECTED_USERNAME = 'moxie.01';
-    const ENCRYPTED_USERNAME =
-      'kj5ah-VbEgjpfJsNt-Wto2H626DRmJSVpYPy0yPOXA8kiSFkBCD8ysFlJ-Z3MhiAnt_R3Nm7ZY0W5fiRDLVbhaE2z-KO2xdf5NcVbkewCzhvveecS3hHskDp1aSfbvwTZNNGPmAuKWvJ1MPdHzsF0w';
-    const ENCRYPTED_USERNAME_ENTROPY = Buffer.from(
-      '4302c613c092a51c5394becffeb6f697300a605348e93f03c3db95e0b03d28f1',
-      'hex'
-    );
-
+    const grpcOverrides = ['AccountsAnonymousLookupUsernameLink'];
     it('can look up links', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: uuid.NIL,
@@ -183,7 +163,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can look up unknown links', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: uuid.NIL,
@@ -208,7 +191,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can handle garbage ciphertexts', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: uuid.NIL,
@@ -242,7 +228,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can handle server errors', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: uuid.NIL,
@@ -271,7 +260,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can handle bad UUIDs', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, _fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, _fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: 'not',
@@ -283,7 +275,10 @@ describe('UnauthUsernamesService', () => {
 
     it('can handle bad entropy', async () => {
       const tokio = new TokioAsyncContext(Native.TokioAsyncContext_new());
-      const [chat, _fakeRemote] = connectUnauth<UnauthUsernamesService>(tokio);
+      const [chat, _fakeRemote] = connectUnauth<UnauthUsernamesService>(
+        tokio,
+        grpcOverrides
+      );
 
       const responseFuture = chat.lookUpUsernameLink({
         uuid: uuid.NIL,
@@ -296,5 +291,45 @@ describe('UnauthUsernamesService', () => {
           code: ErrorCode.InvalidEntropyDataLength,
         });
     });
+  });
+});
+
+describe('UnauthUsernamesServiceGrpc', () => {
+  describe('lookUpUsernameLink', () => {
+    defineTestGrpcCases(
+      NativeNice.TESTING_LookUpUsernameLinkTests(),
+      connectUnauth<UnauthUsernamesService>,
+      async (
+        chat,
+        { uuid: linkUuid, entropy }: NativeNice.LookUpUsernameLinkArgs,
+        resp: NativeNice.LookUpUsernameLinkOut
+      ) => {
+        const out = chat.lookUpUsernameLink({
+          uuid: linkUuid,
+          entropy,
+        });
+        if (typeof resp === 'object') {
+          expect((await out)?.username).to.equal(resp.success);
+        } else {
+          switch (resp) {
+            case 'notFound':
+              void expect(await out).to.be.null;
+              break;
+            case 'linkDataTooShort':
+              await expect(out)
+                .to.eventually.be.rejectedWith(LibSignalErrorBase)
+                .with.property(
+                  'code',
+                  ErrorCode.InvalidUsernameLinkEncryptedData
+                );
+              break;
+            case 'missingResponse':
+              await expect(out)
+                .to.eventually.be.rejectedWith(LibSignalErrorBase)
+                .with.property('code', ErrorCode.IoError);
+          }
+        }
+      }
+    );
   });
 });

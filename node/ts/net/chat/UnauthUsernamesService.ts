@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
+import type { Bytes } from '@signalapp/types';
 import { Buffer } from 'node:buffer';
-import * as uuid from 'uuid';
 
 import * as Native from '../../Native.js';
 import { Aci } from '../../Address.js';
-import { Uuid } from '../../uuid.js';
+import * as uuid from '../../uuid.js';
 import { RequestOptions, UnauthenticatedChatConnection } from '../Chat.js';
 
 // For documentation
@@ -23,6 +23,8 @@ declare module '../Chat' {
   interface UnauthenticatedChatConnection extends UnauthUsernamesService {}
 }
 
+type Uuid = uuid.Uuid;
+
 export interface UnauthUsernamesService {
   /**
    * Looks up a username hash on the service, like that computed by {@link usernames.hash}.
@@ -35,7 +37,7 @@ export interface UnauthUsernamesService {
    */
   lookUpUsernameHash: (
     request: {
-      hash: Uint8Array;
+      hash: Bytes;
     },
     options?: RequestOptions
   ) => Promise<Aci | null>;
@@ -54,17 +56,17 @@ export interface UnauthUsernamesService {
   lookUpUsernameLink: (
     request: {
       uuid: Uuid;
-      entropy: Uint8Array;
+      entropy: Bytes;
     },
     options?: RequestOptions
-  ) => Promise<{ username: string; hash: Uint8Array } | null>;
+  ) => Promise<{ username: string; hash: Bytes } | null>;
 }
 
 UnauthenticatedChatConnection.prototype.lookUpUsernameHash = async function (
   {
     hash,
   }: {
-    hash: Uint8Array;
+    hash: Bytes;
   },
   options?: RequestOptions
 ): Promise<Aci | null> {
@@ -85,10 +87,10 @@ UnauthenticatedChatConnection.prototype.lookUpUsernameLink = async function (
     entropy,
   }: {
     uuid: Uuid;
-    entropy: Uint8Array;
+    entropy: Bytes;
   },
   options?: RequestOptions
-): Promise<{ username: string; hash: Uint8Array } | null> {
+): Promise<{ username: string; hash: Bytes } | null> {
   const response = await this._asyncContext.makeCancellable(
     options?.abortSignal,
     Native.UnauthenticatedChatConnection_look_up_username_link(

@@ -6,6 +6,8 @@
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
+use libsignal_bridge_macros::{BridgedAsValue, bridge_io};
+
 #[cfg(feature = "jni")]
 use crate::jni::HandleJniError;
 use crate::*;
@@ -37,7 +39,10 @@ impl Drop for NeedsCleanup {
             Self::None => {}
             #[cfg(feature = "jni")]
             Self::AttachedToJVM(jvm) => {
-                assert!(jvm.get_env().is_ok());
+                assert!(
+                    jvm.with_top_local_frame(|_env| Ok::<_, ::jni::errors::Error>(()))
+                        .is_ok()
+                );
             }
             #[cfg(feature = "node")]
             Self::FinalizedByNeon => {
@@ -73,8 +78,8 @@ impl<'storage, 'param: 'storage, 'context: 'param> jni::ArgTypeInfo<'storage, 'p
     type StoredType = Self;
 
     fn borrow(
-        env: &mut jni::JNIEnv<'context>,
-        _foreign: &'param Self::ArgType,
+        env: &mut ::jni::Env<'context>,
+        _foreign: &Self::ArgType,
     ) -> Result<Self::StoredType, jni::BridgeLayerError> {
         Ok(Self::AttachedToJVM(
             env.get_java_vm().expect_no_exceptions()?,
@@ -105,6 +110,10 @@ impl<'storage, 'context: 'storage> node::ArgTypeInfo<'storage, 'context> for Nee
     fn load_from(_stored: &'storage mut Self::StoredType) -> Self {
         Self::None
     }
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
+    }
 }
 
 #[cfg(feature = "node")]
@@ -122,6 +131,10 @@ impl<'storage> node::AsyncArgTypeInfo<'storage> for NeedsCleanup {
     fn load_async_arg(_stored: &'storage mut Self::StoredType) -> Self {
         // We only want to test that the storage is cleaned up, not the value passed into the wrapped function.
         Self::None
+    }
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
     }
 }
 
@@ -143,10 +156,10 @@ impl<'a> jni::SimpleArgTypeInfo<'a> for ErrorOnBorrow {
     type ArgType = jni::JObject<'a>;
 
     fn convert_from(
-        _env: &mut jni::JNIEnv<'a>,
+        _env: &mut ::jni::Env<'a>,
         _foreign: &Self::ArgType,
     ) -> Result<Self, jni::BridgeLayerError> {
-        Err(jni::BridgeLayerError::BadArgument(
+        Err(jni::BridgeLayerError::bad_argument(
             "deliberate error".to_string(),
         ))
     }
@@ -161,6 +174,10 @@ impl node::SimpleArgTypeInfo for ErrorOnBorrow {
         _foreign: node::Handle<Self::ArgType>,
     ) -> node::NeonResult<Self> {
         node::Context::throw_type_error(cx, "deliberate error")
+    }
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
     }
 }
 
@@ -182,7 +199,7 @@ impl<'a> jni::SimpleArgTypeInfo<'a> for PanicOnBorrow {
     type ArgType = jni::JObject<'a>;
 
     fn convert_from(
-        _env: &mut jni::JNIEnv<'a>,
+        _env: &mut ::jni::Env<'a>,
         _foreign: &Self::ArgType,
     ) -> Result<Self, jni::BridgeLayerError> {
         panic!("deliberate panic");
@@ -199,6 +216,11 @@ impl node::SimpleArgTypeInfo for PanicOnBorrow {
     ) -> node::NeonResult<Self> {
         panic!("deliberate panic")
     }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
+    }
 }
 
 /// A type that implements ArgTypeInfo but panics on the secondary "load" step after the "borrow"
@@ -209,9 +231,12 @@ impl node::SimpleArgTypeInfo for PanicOnBorrow {
 pub struct PanicOnLoad;
 
 #[cfg(feature = "ffi")]
-impl<'storage> ffi::ArgTypeInfo<'storage> for PanicOnLoad {
+impl ffi::ArgTypeInfoBase for PanicOnLoad {
     type ArgType = *const std::ffi::c_void;
+}
 
+#[cfg(feature = "ffi")]
+impl<'storage> ffi::ArgTypeInfo<'storage> for PanicOnLoad {
     type StoredType = ();
 
     fn borrow(_foreign: Self::ArgType) -> ffi::SignalFfiResult<Self::StoredType> {
@@ -231,8 +256,8 @@ impl<'storage, 'param: 'storage, 'context: 'param> jni::ArgTypeInfo<'storage, 'p
     type StoredType = NeedsCleanup;
 
     fn borrow(
-        env: &mut ::jni::JNIEnv<'context>,
-        _foreign: &'param Self::ArgType,
+        env: &mut ::jni::Env<'context>,
+        _foreign: &Self::ArgType,
     ) -> Result<Self::StoredType, jni::BridgeLayerError> {
         <NeedsCleanup as jni::ArgTypeInfo>::borrow(env, _foreign)
     }
@@ -258,6 +283,11 @@ impl<'storage, 'context: 'storage> node::ArgTypeInfo<'storage, 'context> for Pan
     fn load_from(_stored: &'storage mut Self::StoredType) -> Self {
         panic!("deliberate panic")
     }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
+    }
 }
 
 #[cfg(feature = "node")]
@@ -275,6 +305,11 @@ impl<'storage> node::AsyncArgTypeInfo<'storage> for PanicOnLoad {
 
     fn load_async_arg(_stored: &'storage mut Self::StoredType) -> Self {
         panic!("deliberate panic")
+    }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
     }
 }
 
@@ -296,9 +331,9 @@ impl<'a> jni::ResultTypeInfo<'a> for ErrorOnReturn {
 
     fn convert_into(
         self,
-        _env: &mut jni::JNIEnv<'a>,
+        _env: &mut ::jni::Env<'a>,
     ) -> Result<Self::ResultType, jni::BridgeLayerError> {
-        Err(jni::BridgeLayerError::BadArgument(
+        Err(jni::BridgeLayerError::bad_argument(
             "deliberate error".to_string(),
         ))
     }
@@ -308,8 +343,13 @@ impl<'a> jni::ResultTypeInfo<'a> for ErrorOnReturn {
 impl<'a> node::ResultTypeInfo<'a> for ErrorOnReturn {
     type ResultType = node::JsNull;
 
-    fn convert_into(self, cx: &mut impl node::Context<'a>) -> node::JsResult<'a, Self::ResultType> {
-        cx.throw_type_error("deliberate error")
+    fn convert_into(self, cx: &mut node::Cx<'a>) -> node::JsResult<'a, Self::ResultType> {
+        node::Context::throw_type_error(cx, "deliberate error")
+    }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
     }
 }
 
@@ -331,7 +371,7 @@ impl<'a> jni::ResultTypeInfo<'a> for PanicOnReturn {
 
     fn convert_into(
         self,
-        _env: &mut jni::JNIEnv<'a>,
+        _env: &mut ::jni::Env<'a>,
     ) -> Result<Self::ResultType, jni::BridgeLayerError> {
         panic!("deliberate panic");
     }
@@ -341,11 +381,13 @@ impl<'a> jni::ResultTypeInfo<'a> for PanicOnReturn {
 impl<'a> node::ResultTypeInfo<'a> for PanicOnReturn {
     type ResultType = node::JsNull;
 
-    fn convert_into(
-        self,
-        _cx: &mut impl node::Context<'a>,
-    ) -> node::JsResult<'a, Self::ResultType> {
+    fn convert_into(self, _cx: &mut node::Cx<'a>) -> node::JsResult<'a, Self::ResultType> {
         panic!("deliberate panic");
+    }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "null".into()
     }
 }
 
@@ -401,7 +443,7 @@ impl<'a> jni::SimpleArgTypeInfo<'a> for TestingFutureCancellationGuard {
     type ArgType = jni::ObjectHandle;
 
     fn convert_from(
-        env: &mut jni::JNIEnv<'a>,
+        env: &mut ::jni::Env<'a>,
         foreign: &Self::ArgType,
     ) -> Result<Self, jni::BridgeLayerError> {
         <&TestingFutureCancellationCounter as jni::ArgTypeInfo>::borrow(env, foreign).map(
@@ -416,9 +458,9 @@ impl<'a> jni::SimpleArgTypeInfo<'a> for TestingFutureCancellationGuard {
 impl<'storage> node::AsyncArgTypeInfo<'storage> for TestingFutureCancellationGuard {
     type ArgType = node::JsObject;
     type StoredType = Option<node::DefaultFinalize<Self>>;
-    fn save_async_arg(
-        cx: &mut neon::prelude::FunctionContext,
-        foreign: neon::prelude::Handle<Self::ArgType>,
+    fn save_async_arg<'context>(
+        cx: &mut neon::prelude::FunctionContext<'context>,
+        foreign: neon::prelude::Handle<'context, Self::ArgType>,
     ) -> neon::prelude::NeonResult<Self::StoredType> {
         <&TestingFutureCancellationCounter as node::AsyncArgTypeInfo>::save_async_arg(cx, foreign)
             .map(move |handle| {
@@ -429,6 +471,11 @@ impl<'storage> node::AsyncArgTypeInfo<'storage> for TestingFutureCancellationGua
     }
     fn load_async_arg(stored: &'storage mut Self::StoredType) -> Self {
         stored.take().unwrap().0
+    }
+
+    #[cfg(feature = "metadata")]
+    fn register_ts_ffi_type(_: &mut metadata::node::TsMetadataContext) -> String {
+        "TestingFutureCancellationGuard".into()
     }
 }
 
@@ -459,4 +506,254 @@ fn TestingValueHolder_Get(holder: &TestingValueHolder) -> i32 {
 #[bridge_fn]
 fn TESTING_ReturnPair() -> (i32, String) {
     (1, "libsignal".into())
+}
+
+pub struct TestingIntBox(pub i32);
+bridge_as_handle!(
+    TestingIntBox,
+    swift_type = "TestingIntBox",
+    jni_class = "org.signal.libsignal.internal.TestingIntBox",
+);
+bridge_handle_fns!(TestingIntBox, clone = false);
+
+#[bridge_fn]
+fn TESTING_TestingIntBox_New(value: i32) -> TestingIntBox {
+    TestingIntBox(value)
+}
+#[bridge_fn(nice = true)]
+fn TESTING_TestingIntBox_Get(my_int_box: BridgeHandleRef<'_, TestingIntBox>) -> i32 {
+    my_int_box.0
+}
+
+#[derive(BridgedAsValue, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyTestStruct {
+    my_numeric_field: i32,
+    my_string_field: String,
+}
+#[derive(BridgedAsValue, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyTestPoint(i32, i32);
+
+#[derive(BridgedAsValue, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MyTestEnum {
+    Unit,
+    Single(i32),
+    SingleNamed {
+        x: i32,
+    },
+    Double(i32, i32),
+    #[serde(rename_all = "camelCase")]
+    Record {
+        person_name: String,
+        person_age: i32,
+        position: MyTestPoint,
+        fun_struct: MyTestStruct,
+    },
+}
+
+#[derive(BridgedAsValue, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MySimpleTestEnum {
+    A,
+    B,
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MySimpleTestEnum_identity(x: MySimpleTestEnum) -> MySimpleTestEnum {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestPoint_identity(x: MyTestPoint) -> MyTestPoint {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestStruct_identity(x: MyTestStruct) -> MyTestStruct {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestEnum_identity(x: MyTestEnum) -> MyTestEnum {
+    x
+}
+
+#[bridge_io(TokioAsyncContext, nice = true, jni = false, ffi = false)]
+pub async fn TESTING_MySimpleTestEnum_identity_async(x: MySimpleTestEnum) -> MySimpleTestEnum {
+    x
+}
+
+#[bridge_io(TokioAsyncContext, nice = true, jni = false, ffi = false)]
+pub async fn TESTING_MyTestPoint_identity_async(x: MyTestPoint) -> MyTestPoint {
+    x
+}
+
+#[bridge_io(TokioAsyncContext, nice = true, jni = false, ffi = false)]
+pub async fn TESTING_MyTestStruct_identity_async(x: MyTestStruct) -> MyTestStruct {
+    x
+}
+
+#[bridge_io(TokioAsyncContext, nice = true, jni = false, ffi = false)]
+pub async fn TESTING_MyTestEnum_identity_async(x: MyTestEnum) -> MyTestEnum {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MySimpleTestEnum_to_string(x: MySimpleTestEnum) -> String {
+    match x {
+        MySimpleTestEnum::A => "A",
+        MySimpleTestEnum::B => "B",
+    }
+    .to_string()
+}
+
+#[bridge_fn(nice = true)]
+fn TESTING_MySimpleTestEnum_BridgeVec_to_string(x: BridgeVec<MySimpleTestEnum>) -> String {
+    serde_json::to_string(
+        &x.0.into_iter()
+            .map(TESTING_MySimpleTestEnum_to_string)
+            .collect::<Vec<_>>(),
+    )
+    .expect("JSON succeeds")
+}
+#[bridge_fn(nice = true)]
+fn TESTING_MySimpleTestEnum_BridgeVec_identity(
+    x: BridgeVec<MySimpleTestEnum>,
+) -> BridgeVec<MySimpleTestEnum> {
+    x
+}
+#[bridge_io(TokioAsyncContext, nice = true, jni = false, ffi = false)]
+pub async fn TESTING_MySimpleTestEnum_BridgeVec_identity_async(
+    x: BridgeVec<MySimpleTestEnum>,
+) -> BridgeVec<MySimpleTestEnum> {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestPoint_to_string(x: MyTestPoint) -> String {
+    serde_json::to_string(&x).expect("JSON succeeds")
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestStruct_to_string(x: MyTestStruct) -> String {
+    serde_json::to_string(&x).expect("JSON succeeds")
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_MyTestEnum_to_string(x: MyTestEnum) -> String {
+    serde_json::to_string(&x).expect("JSON succeeds")
+}
+
+pub struct MyRemoteDeriveStruct {
+    x: i32,
+    y: i32,
+}
+pub enum MyRemoteDeriveEnum {
+    Unit,
+    Tuple(i32, i32),
+    Record { x: String, y: i32 },
+}
+
+mod remote_derive_test {
+    use libsignal_bridge_macros::BridgedAsValue;
+
+    use crate::*;
+    #[derive(BridgedAsValue)]
+    #[bridge(remote = super::MyRemoteDeriveStruct)]
+    #[allow(unused)] // Since it's a remote derive
+    pub struct MyRemoteDeriveStruct {
+        x: i32,
+        y: i32,
+    }
+    #[derive(BridgedAsValue)]
+    #[bridge(remote = super::MyRemoteDeriveEnum)]
+    #[allow(unused)] // Since it's a remote derive
+    pub enum MyRemoteDeriveEnum {
+        Unit,
+        Tuple(i32, i32),
+        Record { x: String, y: i32 },
+    }
+}
+
+#[bridge_fn(nice = true, jni = false)]
+pub fn TESTING_MyRemoteDeriveEnum_identity(x: MyRemoteDeriveEnum) -> MyRemoteDeriveEnum {
+    x
+}
+
+#[bridge_fn(nice = true, jni = false)]
+pub fn TESTING_MyRemoteDeriveStruct_identity(x: MyRemoteDeriveStruct) -> MyRemoteDeriveStruct {
+    x
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_ReturnIoError() -> BridgedError<std::io::Error> {
+    BridgedError(std::io::Error::other("testing"))
+}
+
+#[bridge_fn(nice = true)]
+pub fn TESTING_ReturnSomeIoError(present: bool) -> Option<BridgedError<std::io::Error>> {
+    present.then(|| BridgedError(std::io::Error::other("testing")))
+}
+
+#[derive(BridgedAsValue, serde::Serialize)]
+#[bridge(
+    ffi_nice_type = "MyNiceTypeStruct",
+    jni_nice_type = "org.signal.libsignal.internal.MyNiceTypeStruct"
+)]
+pub struct MyNiceTypeStructNot {
+    x: i32,
+    y: i32,
+}
+
+#[derive(BridgedAsValue, serde::Serialize)]
+#[bridge(
+    ffi_nice_type = "MyNiceTypeEnum",
+    jni_nice_type = "org.signal.libsignal.internal.MyNiceTypeEnum"
+)]
+pub enum MyNiceTypeEnumNot {
+    Unit,
+    Single(i32),
+}
+
+#[derive(BridgedAsValue, serde::Serialize)]
+#[bridge(
+    ffi_nice_type = "MyNiceTypeSimpleEnum",
+    jni_nice_type = "org.signal.libsignal.internal.MyNiceTypeSimpleEnum"
+)]
+pub enum MyNiceTypeSimpleEnumNot {
+    A,
+    B,
+}
+
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeStruct_identity(x: MyNiceTypeStructNot) -> MyNiceTypeStructNot {
+    x
+}
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeStruct_to_string(x: MyNiceTypeStructNot) -> String {
+    serde_json::to_string(&x).expect("can convert to json")
+}
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeEnum_identity(x: MyNiceTypeEnumNot) -> MyNiceTypeEnumNot {
+    x
+}
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeEnum_to_string(x: MyNiceTypeEnumNot) -> String {
+    serde_json::to_string(&x).expect("can convert to json")
+}
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeSimpleEnum_identity(
+    x: MyNiceTypeSimpleEnumNot,
+) -> MyNiceTypeSimpleEnumNot {
+    x
+}
+#[bridge_fn(nice = true, node = false)]
+pub fn TESTING_MyNiceTypeSimpleEnum_to_string(x: MyNiceTypeSimpleEnumNot) -> String {
+    serde_json::to_string(&x).expect("can convert to json")
+}
+
+#[bridge_fn]
+pub fn TESTING_DowncastViaAsTypeOnReturn(x: i64) -> AsType<i64, i32> {
+    x.into()
 }

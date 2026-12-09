@@ -8,11 +8,13 @@ use std::panic::RefUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use libsignal_core::LogSafeDisplay as _;
+use libsignal_net::certs::{ExpireEd25519Root, ExpireRsaRoot};
 use libsignal_net::connect_state::{
     ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory,
     SUGGESTED_CONNECT_CONFIG, SUGGESTED_TLS_PRECONNECT_LIFETIME,
 };
-use libsignal_net::enclave::{EnclaveEndpoint, EnclaveKind};
+use libsignal_net::enclave::AnyEnclaveEndpoint;
 use libsignal_net::env::{Env, StaticIpOrder, UserAgent};
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net::infra::route::{
@@ -20,7 +22,9 @@ use libsignal_net::infra::route::{
     RouteProviderExt as _, UnresolvedWebsocketServiceRoute,
 };
 use libsignal_net::infra::tcp_ssl::{InvalidProxyConfig, TcpSslConnector};
-use libsignal_net::infra::{AsHttpHeader as _, EnableDomainFronting, OverrideNagleAlgorithm};
+use libsignal_net::infra::{
+    AsHttpHeader as _, AsStaticHttpHeader as _, EnableDomainFronting, OverrideNagleAlgorithm,
+};
 use rand::TryRngCore as _;
 
 pub use self::remote_config::BuildVariant;
@@ -30,6 +34,7 @@ use crate::*;
 pub mod cdsi;
 pub mod chat;
 pub mod registration;
+pub mod svr2;
 pub mod svrb;
 
 pub use libsignal_net::infra::EnforceMinimumTls;
@@ -132,7 +137,7 @@ impl ConnectionManager {
         remote_config: HashMap<String, Arc<str>>,
         build_variant: BuildVariant,
     ) -> Self {
-        log::info!("Initializing connection manager for {}...", &environment);
+        log::info!("Initializing connection manager for {}...", environment);
         Self::new_from_static_environment(
             environment.env(),
             user_agent,
@@ -180,6 +185,7 @@ impl ConnectionManager {
     }
 
     pub fn set_proxy_mode(&self, proxy_mode: DirectOrProxyMode) {
+        log::info!("set_proxy_mode({})", proxy_mode.log_safe_display());
         let mut guard = self.transport_connector.lock().expect("not poisoned");
         guard.set_proxy_mode(proxy_mode);
     }
@@ -187,6 +193,31 @@ impl ConnectionManager {
     pub fn set_invalid_proxy(&self) {
         let mut guard = self.transport_connector.lock().expect("not poisoned");
         guard.set_invalid();
+    }
+
+    /// Resets the route configuration to include or exclude censorship circumvention routes.
+    ///
+    /// This is not itself a network change event; existing working connections are expected to
+    /// continue to work, and existing failing connections will continue to fail.
+    pub fn set_censorship_circumvention_enabled(&self, enable: bool) {
+        let reflector_proxies = enable.then(|| {
+            let providers = (self.env.reflector_providers)();
+            assert!(
+                !providers.is_empty(),
+                // This is not *technically* true, because the `localhost_test_env_with_ports` contains an emptly list
+                // of reflector providers, but that's only used in tests.
+                "reflector providers are configured at compile time, so they should never be empty"
+            );
+            ConnectionProxyConfig::Reflector {
+                providers,
+                user_agent: self.user_agent.header_value(),
+            }
+        });
+        log::info!("set_censorship_circumvention_enabled({enable})");
+        self.transport_connector
+            .lock()
+            .expect("not poisoned")
+            .set_reflector(reflector_proxies);
     }
 
     pub fn is_using_proxy(&self) -> Result<bool, InvalidProxyConfig> {
@@ -206,15 +237,6 @@ impl ConnectionManager {
             .allow_ipv6 = ipv6_enabled;
     }
 
-    /// Resets the endpoint connections to include or exclude censorship circumvention routes.
-    ///
-    /// This is not itself a network change event; existing working connections are expected to
-    /// continue to work, and existing failing connections will continue to fail.
-    pub fn set_censorship_circumvention_enabled(&self, enabled: bool) {
-        let new_endpoints = EndpointConnections::new(&self.env, enabled, EnforceMinimumTls::Yes);
-        *self.endpoints.lock().expect("not poisoned") = Arc::new(new_endpoints);
-    }
-
     pub fn set_remote_config(
         &self,
         remote_config: HashMap<String, Arc<str>>,
@@ -224,13 +246,59 @@ impl ConnectionManager {
             RemoteConfig::new(remote_config, build_variant);
     }
 
-    fn tcp_nagle_override(&self) -> OverrideNagleAlgorithm {
+    fn chat_grpc_overrides(&self) -> HashMap<&'static str, libsignal_net::chat::GrpcOverride> {
+        use libsignal_net::chat::GrpcOverride;
         let guard = self.remote_config.lock().expect("not poisoned");
-        if guard.is_enabled(RemoteConfigKey::DisableNagleAlgorithm) {
-            OverrideNagleAlgorithm::OverrideToOff
-        } else {
-            OverrideNagleAlgorithm::UseSystemDefault
-        }
+        guard
+            .iter_enabled()
+            .filter_map(|(k, v)| {
+                k.as_grpc_request_name().map(|k| {
+                    (
+                        k,
+                        if **v == *"ws" {
+                            GrpcOverride::UseWs
+                        } else {
+                            GrpcOverride::UseGrpc
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn offer_compression_for_key_transparency(&self) -> bool {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .is_enabled(RemoteConfigKey::OfferCompressionForKeyTransparency)
+    }
+
+    fn expire_ed25519_root_for_chat(&self) -> ExpireEd25519Root {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_ed25519_root_for_chat()
+    }
+
+    fn expire_ed25519_root_for_non_chat(&self) -> ExpireEd25519Root {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_ed25519_root_for_non_chat()
+    }
+
+    fn expire_rsa_root_for_chat(&self) -> ExpireRsaRoot {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_rsa_root_for_chat()
+    }
+
+    fn expire_rsa_root_for_non_chat(&self) -> ExpireRsaRoot {
+        self.remote_config
+            .lock()
+            .expect("not poisoned")
+            .expire_rsa_root_for_non_chat()
     }
 
     const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -260,7 +328,7 @@ impl ConnectionManager {
 
     pub fn enclave_connection_resources(
         &self,
-        enclave: &EnclaveEndpoint<impl EnclaveKind>,
+        enclave: &dyn AnyEnclaveEndpoint,
     ) -> Result<
         (
             EnclaveConnectionResources<'_>,
@@ -275,18 +343,19 @@ impl ConnectionManager {
             let guard = self.endpoints.lock().expect("not poisoned");
             (guard.enable_fronting, guard.enforce_minimum_tls)
         };
-        let override_nagle_algorithm = self.tcp_nagle_override();
         let route_provider = enclave
             .enclave_websocket_provider_with_options(
                 enable_domain_fronting,
                 enforce_minimum_tls,
-                override_nagle_algorithm,
+                self.expire_ed25519_root_for_non_chat(),
+                self.expire_rsa_root_for_non_chat(),
+                OverrideNagleAlgorithm::OverrideToOff,
             )
             .map_routes(|mut route| {
                 route.fragment.headers.extend([self.user_agent.as_header()]);
                 route
             });
-        let confirmation_header_name = enclave.domain_config.connect.confirmation_header_name;
+        let confirmation_header_name = enclave.domain_config().connect.confirmation_header_name;
         Ok((
             EnclaveConnectionResources {
                 connect_state: &self.connect,
@@ -314,7 +383,7 @@ mod test {
     use ::tokio; // otherwise ambiguous with the tokio submodule
     use assert_matches::assert_matches;
     use libsignal_net::chat::ConnectError;
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     use super::*;
     use crate::net::chat::UnauthenticatedChatConnection;
@@ -327,6 +396,154 @@ mod test {
             "test-user-agent",
             Default::default(),
             BuildVariant::Production,
+        );
+    }
+
+    #[test_case(
+        Environment::Staging,
+        "/tls-tunnel-staging",
+        "reflector-staging-signal.global.ssl.fastly.net"
+        ; "staging"
+    )]
+    #[test_case(
+        Environment::Prod,
+        "/tls-tunnel",
+        "reflector-signal.global.ssl.fastly.net"
+        ; "prod"
+    )]
+    fn censorship_circumvention_uses_environment_specific_routes(
+        env: Environment,
+        expected_endpoint: &str,
+        expected_http_host: &str,
+    ) {
+        let cm = ConnectionManager::new(
+            env,
+            "test-user-agent",
+            Default::default(),
+            BuildVariant::Production,
+        );
+        cm.set_censorship_circumvention_enabled(true);
+
+        let guard = cm.transport_connector.lock().expect("not poisoned");
+        let proxy_mode = guard.proxy().expect("valid proxy config");
+        assert_matches!(
+            proxy_mode,
+            DirectOrProxyMode::DirectThenProxy(ConnectionProxyConfig::Reflector {
+                providers,
+                user_agent,
+            })
+                if providers.iter().all(|p| p.endpoint.as_str() == expected_endpoint)
+                    && providers[0].http_host == expected_http_host
+                    && user_agent.to_str().expect("valid header")
+                        .starts_with("test-user-agent libsignal/")
+        );
+    }
+
+    #[test_matrix((true, false))]
+    fn censorship_circumvention_toggle_does_not_disturb_existing_http_proxy(enable: bool) {
+        use libsignal_net::infra::host::Host;
+        use libsignal_net::infra::route::HttpProxy;
+        use nonzero_ext::nonzero;
+
+        let cm = ConnectionManager::new(
+            Environment::Prod,
+            "test-user-agent",
+            Default::default(),
+            BuildVariant::Production,
+        );
+
+        let http_proxy = ConnectionProxyConfig::Http(HttpProxy {
+            proxy_host: Host::Domain(Arc::from("proxy.example.com")),
+            proxy_port: nonzero!(8080_u16),
+            proxy_tls: None,
+            proxy_authorization: None,
+            resolve_hostname_locally: false,
+        });
+        cm.set_proxy_mode(DirectOrProxyMode::DirectThenProxy(http_proxy));
+
+        cm.set_censorship_circumvention_enabled(enable);
+        let guard = cm.transport_connector.lock().expect("not poisoned");
+        assert_matches!(
+            guard.proxy().expect("valid proxy config"),
+            DirectOrProxyMode::DirectThenProxy(ConnectionProxyConfig::Http(_))
+        );
+    }
+
+    #[test_matrix([true, false])]
+    fn censorship_circumvention_proxy_toggle_does_not_disturb_invalid_proxy_state(enable: bool) {
+        let cm = ConnectionManager::new(
+            Environment::Prod,
+            "test-user-agent",
+            Default::default(),
+            BuildVariant::Production,
+        );
+        cm.set_invalid_proxy();
+
+        cm.set_censorship_circumvention_enabled(enable);
+        assert_matches!(
+            cm.transport_connector.lock().expect("not poisoned").proxy(),
+            Err(_)
+        );
+    }
+
+    #[test]
+    fn censorship_circumvention_proxy_disable_sets_direct_only() {
+        let cm = ConnectionManager::new(
+            Environment::Prod,
+            "test-user-agent",
+            Default::default(),
+            BuildVariant::Production,
+        );
+        cm.set_censorship_circumvention_enabled(true);
+        cm.set_censorship_circumvention_enabled(false);
+
+        let guard = cm.transport_connector.lock().expect("not poisoned");
+        assert_matches!(guard.proxy(), Ok(DirectOrProxyMode::DirectOnly));
+    }
+
+    #[test]
+    fn censorship_circumvention_survives_explicit_proxy_set_then_clear() {
+        use libsignal_net::infra::host::Host;
+        use libsignal_net::infra::route::HttpProxy;
+        use nonzero_ext::nonzero;
+
+        let cm = ConnectionManager::new(
+            Environment::Prod,
+            "test-user-agent",
+            Default::default(),
+            BuildVariant::Production,
+        );
+
+        cm.set_censorship_circumvention_enabled(true);
+
+        // An explicit user proxy takes precedence over the reflector.
+        cm.set_proxy_mode(DirectOrProxyMode::DirectThenProxy(
+            ConnectionProxyConfig::Http(HttpProxy {
+                proxy_host: Host::Domain(Arc::from("proxy.example.com")),
+                proxy_port: nonzero!(8080_u16),
+                proxy_tls: None,
+                proxy_authorization: None,
+                resolve_hostname_locally: false,
+            }),
+        ));
+        assert_matches!(
+            cm.transport_connector
+                .lock()
+                .expect("not poisoned")
+                .proxy()
+                .expect("valid proxy config"),
+            DirectOrProxyMode::DirectThenProxy(ConnectionProxyConfig::Http(_))
+        );
+
+        // ... but clearing it falls back to the reflector.
+        cm.set_proxy_mode(DirectOrProxyMode::DirectOnly);
+        assert_matches!(
+            cm.transport_connector
+                .lock()
+                .expect("not poisoned")
+                .proxy()
+                .expect("valid proxy config"),
+            DirectOrProxyMode::DirectThenProxy(ConnectionProxyConfig::Reflector { .. })
         );
     }
 

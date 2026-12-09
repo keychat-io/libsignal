@@ -25,7 +25,7 @@ message BackupInfo {
 //    LTR locales), but can appear anywhere relative to other frames respecting
 //    rule 2 (after Recipients and Chats).
 //
-// Recipients, Chats, StickerPacks, AdHocCalls, and NotificationProfiles
+// Recipients, Chats, StickerPacks, AdHocCalls, NotificationProfiles, and FavoriteStickerList
 // can be in any order. (But must respect rule 2.)
 //
 // For example, Chats may all be together at the beginning,
@@ -37,10 +37,12 @@ message Frame {
     Recipient recipient = 2;
     Chat chat = 3;
     ChatItem chatItem = 4;
-    StickerPack stickerPack = 5;
+    StickerPack installedStickerPack = 5;
     AdHocCall adHocCall = 6;
     NotificationProfile notificationProfile = 7;
     ChatFolder chatFolder = 8;
+    StickerPack hiddenStickerPack = 9; // Only applies to available/uninstalled sticker packs.
+    FavoriteStickerList favoriteStickerList = 10;
   }
 }
 
@@ -103,6 +105,12 @@ message AccountData {
   }
 
   message AccountSettings {
+    enum UnreadBadgeType {
+      UNKNOWN_BADGE_TYPE = 0; // Interpret as "Unread messages"
+      UNREAD_MESSAGES = 1;
+      UNREAD_CHATS = 2;
+    }
+
     bool readReceipts = 1;
     bool sealedSenderIndicators = 2;
     bool typingIndicators = 3;
@@ -134,6 +142,16 @@ message AccountData {
     AppTheme appTheme = 28;  // If unset, treat the same as "Unknown" case
     CallsUseLessDataSetting callsUseLessDataSetting = 29;  // If unset, treat the same as "Unknown" case
     bool allowSealedSenderFromAnyone = 30;
+    bool allowAutomaticKeyVerification = 31;
+    bool hasSeenAdminDeleteEducationDialog = 32;
+    UnreadBadgeType unreadBadgeType = 33;
+    optional bool includeMutedChatsInBadge = 34; // If unset, consider this disabled
+    optional bool reactionNotifications = 35; // If unset, consider this enabled
+    optional bool notifyForCallsIfMuted = 36; // If unset, consider this disabled
+    optional bool notifyForMentionsIfMuted = 37; // If unset, consider this enabled
+    optional bool notifyForRepliesIfMuted = 38; // If unset, consider this enabled
+    optional bool showUnreadReminders = 39; // If unset, consider this enabled
+    optional bool notifyWhenContactJoins = 40; // If unset, consider this disabled
   }
 
   message SubscriberData {
@@ -166,6 +184,10 @@ message AccountData {
     NavigationBarSize navigationBarSize = 3; // If unset, treat the same as "Unknown" case
   }
 
+  message IOSSpecificSettings {
+    bool isSystemCallLogEnabled = 1;
+  }
+
   bytes profileKey = 1;
   optional string username = 2;
   UsernameLink usernameLink = 3;
@@ -180,6 +202,8 @@ message AccountData {
   AndroidSpecificSettings androidSpecificSettings = 12;
   string bioText = 13;
   string bioEmoji = 14;
+  reserved /*keyTransparencyData*/ 15;
+  IOSSpecificSettings iosSpecificSettings = 16;
 }
 
 message Recipient {
@@ -192,6 +216,7 @@ message Recipient {
     Self self = 5;
     ReleaseNotes releaseNotes = 6;
     CallLink callLink = 7;
+    DeletedContact deletedContact = 8;
   }
 }
 
@@ -268,6 +293,11 @@ message Contact {
   string systemFamilyName = 19;
   string systemNickname = 20;
   optional AvatarColor avatarColor = 21;
+  // Opaque blob containing key transparency data for the contact
+  optional bytes keyTransparencyData = 22;
+  uint64 blockedAtTimestamp = 23; // if `blocked` is true, 0 means unknown block time
+  Name sharedName = 24; // absent iff both `given` and `family` are empty, name provided by third party
+  uint64 hiddenAtTimestamp = 25; // if `visibility` is not VISIBLE, 0 means unknown hide time
 }
 
 message Group {
@@ -284,6 +314,8 @@ message Group {
   GroupSnapshot snapshot = 5;
   bool blocked = 6;
   optional AvatarColor avatarColor = 7;
+  uint64 blockedAtTimestamp = 8; // if `blocked` is true, 0 means unknown block time
+  bool deletedTombstone = 9;
 
   // These are simply plaintext copies of the groups proto from Groups.proto.
   // They should be kept completely in-sync with Groups.proto.
@@ -302,8 +334,9 @@ message Group {
     repeated MemberPendingProfileKey membersPendingProfileKey = 8;
     repeated MemberPendingAdminApproval membersPendingAdminApproval = 9;
     bytes inviteLinkPassword = 10;
-    bool announcements_only = 12;
-    repeated MemberBanned members_banned = 13;
+    bool announcementsOnly = 12;
+    repeated MemberBanned membersBanned = 13;
+    bool terminated = 14;
   }
 
   message GroupAttributeBlob {
@@ -328,6 +361,8 @@ message Group {
     reserved /*profileKey*/ 3; // This field is ignored in Backups, in favor of Contact frames for members
     reserved /*presentation*/ 4; // This field is deprecated in the context of static group state
     uint32 joinedAtVersion = 5;
+    string labelEmoji = 6;
+    string labelString = 7;
   }
 
   message MemberPendingProfileKey {
@@ -360,6 +395,7 @@ message Group {
     AccessRequired attributes = 1;
     AccessRequired members = 2;
     AccessRequired addFromInviteLink = 3;
+    AccessRequired memberLabel = 4;
   }
 }
 
@@ -369,6 +405,8 @@ message Self {
 
 message ReleaseNotes {}
 
+message DeletedContact {}
+
 message Chat {
   uint64 id = 1; // generated id for reference only within this file
   uint64 recipientId = 2;
@@ -377,9 +415,13 @@ message Chat {
   optional uint64 expirationTimerMs = 5;
   optional uint64 muteUntilMs = 6; // INT64_MAX (2^63 - 1) = "always muted".
   bool markedUnread = 7;
-  bool dontNotifyForMentionsIfMuted = 8;
+  bool dontNotifyForMentionsIfMuted = 8; // will be deprecated in favor of [notifyForMentionsIfMuted]
   ChatStyle style = 9;
   uint32 expireTimerVersion = 10;
+  optional bool notifyForCallsIfMuted = 11; // If unset, use default global settings
+  optional bool notifyForMentionsIfMuted = 12; // If unset, use default global settings. Only for groups. If [dontNotifyForMentionsIfMuted] is true, this should be initialized to false.
+  optional bool notifyForRepliesIfMuted = 13; // If unset, use default global settings. Only for groups.
+  optional bool showUnreadReminders = 14; // If unset, use default global settings
 }
 
 /**
@@ -402,7 +444,7 @@ message CallLink {
   string name = 3;
   Restrictions restrictions = 4;
   uint64 expirationMs = 5;
-  optional bytes epoch = 6; // May be absent/empty for older links
+  reserved /*epoch*/ 6;
 }
 
 message AdHocCall {
@@ -495,6 +537,7 @@ message ChatItem {
     ViewOnceMessage viewOnceMessage = 18;
     DirectStoryReplyMessage directStoryReplyMessage = 19; // group story reply messages are not backed up
     Poll poll = 20;
+    AdminDeletedMessage adminDeletedMessage = 22;
   }
 
   PinDetails pinDetails = 21; // only set if message is pinned
@@ -658,6 +701,12 @@ message ContactAttachment {
     string nickname = 6;
   }
 
+  // The sharer's Signal nickname for this contact
+  message SignalNickname {
+    string given = 1;
+    string family = 2;
+  }
+
   message Phone {
     enum Type {
       UNKNOWN = 0; // Interpret as "Home"
@@ -706,11 +755,15 @@ message ContactAttachment {
   }
 
   optional Name name = 1;
+  reserved 2;
   repeated Phone number = 3;
   repeated Email email = 4;
   repeated PostalAddress address = 5;
   optional FilePointer avatar = 6;
   string organization = 7;
+  bytes aci = 8; // should be 16 bytes
+  optional SignalNickname nickname = 9; // absent iff both `given` and `family` are empty
+  string note = 10;
 }
 
 message StickerMessage {
@@ -820,6 +873,11 @@ message FilePointer {
   optional string caption = 10;
   optional string blurHash = 11;
   LocatorInfo locatorInfo = 13;
+  // Waveform for audio attachments. Each byte represents a "bar" in the
+  // waveform, with 0 as silence 255 as loudest. At most 100 bytes/bars.
+  optional bytes audioWaveform = 14;
+  // Duration of an audio attachment, in seconds.
+  optional float audioDurationSeconds = 15;
 }
 
 message Quote {
@@ -842,6 +900,14 @@ message Quote {
   optional Text text = 3;
   repeated QuotedAttachment attachments = 4;
   Type type = 5;
+
+  // We don't always know the group for a private reply in cases where groups were fully deleted after
+  // receiving the message. Always prefer setting the [privateReplyGroupRecipientId] if available, falling back to
+  // [unknownPrivateReply] only when it isn't.
+  oneof privateReplyDescriptor {
+    bool unknownPrivateReply = 6;
+    uint64 privateReplyGroupRecipientId = 7;
+  }
 }
 
 message BodyRange {
@@ -893,6 +959,10 @@ message Poll {
   repeated PollOption options = 3; // At least two
   bool hasEnded = 4;
   repeated Reaction reactions = 5;
+}
+
+message AdminDeletedMessage {
+  uint64 adminId = 1; // id of the admin that deleted the message
 }
 
 message ChatUpdateMessage {
@@ -1016,6 +1086,7 @@ message LearnedProfileChatUpdate {
   oneof previousName {
     uint64 e164 = 1;
     string username = 2;
+    string sharedName = 3;
   }
 }
 
@@ -1065,6 +1136,8 @@ message GroupChangeChatUpdate {
       GroupV2MigrationDroppedMembersUpdate groupV2MigrationDroppedMembersUpdate = 32;
       GroupSequenceOfRequestsAndCancelsUpdate groupSequenceOfRequestsAndCancelsUpdate = 33;
       GroupExpirationTimerUpdate groupExpirationTimerUpdate = 34;
+      GroupMemberLabelAccessLevelChangeUpdate groupMemberLabelAccessLevelChangeUpdate = 35;
+      GroupTerminateChangeUpdate groupTerminateChangeUpdate = 36;
     }
   }
 
@@ -1111,6 +1184,11 @@ message GroupMembershipAccessLevelChangeUpdate {
   GroupV2AccessLevel accessLevel = 2;
 }
 
+message GroupMemberLabelAccessLevelChangeUpdate {
+  optional bytes updaterAci = 1;
+  GroupV2AccessLevel accessLevel = 2;
+}
+
 message GroupAttributesAccessLevelChangeUpdate {
   optional bytes updaterAci = 1;
   GroupV2AccessLevel accessLevel = 2;
@@ -1135,6 +1213,7 @@ message GroupMemberLeftUpdate {
 message GroupMemberRemovedUpdate {
   optional bytes removerAci = 1;
   bytes removedAci = 2;
+  bool deleteData = 3;
 }
 
 message SelfInvitedToGroupUpdate {
@@ -1274,6 +1353,11 @@ message GroupExpirationTimerUpdate {
   optional bytes updaterAci = 2;
 }
 
+message GroupTerminateChangeUpdate {
+  optional bytes updaterAci = 1;
+  bool deleteData = 2;
+}
+
 message PollTerminateUpdate {
   uint64 targetSentTimestamp = 1;
   string question = 2; // Between 1-100 characters
@@ -1289,8 +1373,25 @@ message StickerPack {
   bytes packKey = 2;
 }
 
+message FavoriteStickerList {
+  message FavoriteSticker {
+    bytes packId = 1;
+    bytes packKey = 2;
+    uint32 stickerId = 3;
+    uint64 favoritedAtTimestamp = 4;
+  }
+
+  repeated FavoriteSticker favoriteSticker = 1;  // At most 500 stickers
+}
+
 message ChatStyle {
   message Gradient {
+    // Color ordering:
+    //   0   degrees: bottom-to-top
+    //   90  degrees: left-to-right
+    //   180 degrees: top-to-bottom
+    //   270 degrees: right-to-left
+
     uint32 angle = 1; // degrees
     repeated fixed32 colors = 2; // 0xAARRGGBB
     repeated float positions = 3; // percent from 0 to 1

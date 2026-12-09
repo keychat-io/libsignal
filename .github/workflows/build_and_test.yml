@@ -20,6 +20,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# WARNING: Make sure not to put any secrets in job-wide env vars
+# if they're available in the public repo! They could end up in
+# a public GitHub Actions cache.
 env:
   CARGO_TERM_COLOR: always
   NDK_VERSION: 28.0.13004108
@@ -28,7 +31,7 @@ env:
   # https://doc.rust-lang.org/cargo/reference/profiles.html#debug
   CARGO_PROFILE_DEV_DEBUG: limited
   DO_CLEAN_BUILD_AND_POPULATE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
-  SHOULD_USE_CARGO_CACHE: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_ENDPOINT != '' && inputs.skip_cargo_cache != true }}
+  SHOULD_USE_CARGO_CACHE: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_ENDPOINT != '' && secrets.R2_BUCKET_NAME != '' && inputs.skip_cargo_cache != true }}
 
 jobs:
   changes:
@@ -49,11 +52,12 @@ jobs:
       rust_ios: ${{ steps.filter.outputs.rust_ios }}
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
-    - uses: dorny/paths-filter@0bc4621a3135347011ad047f9ecf449bf72ce2bd # v3.0
+    - uses: dorny/paths-filter@9d7afb8d214ad99e78fbd4247752c4caed2b6e4c # v4.0
+
       id: filter
       with:
         filters: |
@@ -94,7 +98,8 @@ jobs:
           swift:
           - *rust_ios
           - 'swift/**'
-          - 'LibSignalClient.podspec'
+          - 'Package.resolved'
+          - 'Package.swift'
           ignored:
           - 'LICENSE'
           - '*.md'
@@ -126,18 +131,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [nightly, stable]
+        version: [pinned, msrv]
         include:
-        - version: nightly
+        - version: pinned
           toolchain: "$(cat rust-toolchain)"
-        - version: stable
+        - version: msrv
           # Extract 'rust-version' value from Cargo.toml.
           toolchain: "$(yq '.workspace.package.rust-version' $(git rev-parse --show-toplevel)/Cargo.toml)"
 
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
@@ -156,7 +161,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: rust-${{ matrix.version }}
@@ -177,11 +182,11 @@ jobs:
 
     - name: Clippy
       run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
-      if: matrix.version == 'nightly'
+      if: matrix.version == 'pinned'
 
     - name: Rust docs
-      run: cargo +${{ matrix.toolchain }} doc --workspace --all-features --keep-going
-      if: matrix.version == 'stable'
+      run: cargo +${{ matrix.toolchain }} doc --workspace --all-features --no-deps --document-private-items --keep-going
+      if: matrix.version == 'pinned'
       env:
         RUSTDOCFLAGS: -D warnings
 
@@ -192,7 +197,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -209,22 +214,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [nightly, stable]
+        version: [pinned, msrv]
         include:
-        - version: nightly
+        - version: pinned
           toolchain: "$(cat rust-toolchain)"
-        - version: stable
+        - version: msrv
           # Extract 'rust-version' value from Cargo.toml.
           toolchain: "$(yq '.workspace.package.rust-version' $(git rev-parse --show-toplevel)/Cargo.toml)"
 
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
-    - run: sudo apt-get update && sudo apt-get install gcc-multilib g++-multilib
+    - run: sudo apt-get install -U gcc-multilib g++-multilib
 
     - name: Install protoc
       run: ./bin/install_protoc_linux
@@ -241,7 +246,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: rust32-${{ matrix.version }}
@@ -250,6 +255,9 @@ jobs:
     - name: Run tests (32-bit)
       # Exclude signal-neon-futures because those tests run Node
       run: cargo +${{ matrix.toolchain }} test --workspace --all-features --verbose --target i686-unknown-linux-gnu --exclude signal-neon-futures --no-fail-fast -- --include-ignored
+      env:
+        CFLAGS: "-msse2" # for BoringSSL
+        CXXFLAGS: "-msse2" # for BoringSSL
 
     - name: Save cargo cache
       if: ${{ env.SHOULD_USE_CARGO_CACHE == 'true' }}
@@ -258,7 +266,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -273,7 +281,7 @@ jobs:
     if: ${{ needs.changes.outputs.rust == 'true' }}
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
@@ -297,7 +305,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: rust-fuzz-build
@@ -325,7 +333,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -342,7 +350,7 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
@@ -351,15 +359,15 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Resolve pinned nightly toolchain
+    - name: Resolve pinned toolchain
       id: rust-fmt-toolchain
-      run: echo "pinned-nightly-toolchain=$(cat rust-toolchain)" >> "$GITHUB_OUTPUT"
+      run: echo "pinned-toolchain=$(cat rust-toolchain)" >> "$GITHUB_OUTPUT"
 
-    - name: Install pinned nightly toolchain
-      run: rustup toolchain install "${{ steps.rust-fmt-toolchain.outputs.pinned-nightly-toolchain }}" --profile minimal --component rustfmt
+    - name: Install pinned toolchain
+      run: rustup toolchain install "${{ steps.rust-fmt-toolchain.outputs.pinned-toolchain }}" --profile minimal --component rustfmt
 
     - name: Cache locally-built tools
-      uses: runs-on/cache@3a15256b3556fbc5ae15f7f04598e4c7680e9c25 # v4
+      uses: runs-on/cache@575425708ccb521bfce731e8d8a67f7f337b8954 # main as of 2026-04-10
       with:
         path: local-tools
         key: local-tools-${{ runner.os }}-infra-${{ hashFiles('acknowledgments/cargo-about-version', '.taplo-cli-version') }}
@@ -378,15 +386,18 @@ jobs:
     - name: Cargo.toml formatting check
       run: PATH="$PATH:$PWD/local-tools/bin" taplo format -c .taplo.toml --check
 
+    - name: Lint Cargo.toml
+      run: bin/verify-cargo-toml.py
+
     - name: Rustfmt check
-      run: cargo +${{ steps.rust-fmt-toolchain.outputs.pinned-nightly-toolchain }} fmt --all -- --check
+      run: cargo +${{ steps.rust-fmt-toolchain.outputs.pinned-toolchain }} fmt --all -- --check
 
     - name: Rustfmt check for cross-version-testing
-      run: cargo +${{ steps.rust-fmt-toolchain.outputs.pinned-nightly-toolchain }} fmt --all -- --check
+      run: cargo +${{ steps.rust-fmt-toolchain.outputs.pinned-toolchain }} fmt --all -- --check
       working-directory: rust/protocol/cross-version-testing
 
     - name: Check acknowledgments
-      run: PATH="$PATH:$PWD/local-tools/bin" ./bin/regenerate_acknowledgments.sh && git diff --exit-code acknowledgments
+      run: PATH="$PATH:$PWD/local-tools/bin" ./bin/regenerate_acknowledgments.sh --check
 
   java_android:
     name: Java Android
@@ -405,9 +416,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - run: echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+    - run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
 
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
         # Download all commits so we can search for the merge base with origin/main.
@@ -422,8 +433,6 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - run: cargo +stable install --version "$(cat .cbindgen-version)" --locked cbindgen
-
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal --target aarch64-linux-android,armv7-linux-androideabi
 
     - name: Restore cargo cache
@@ -434,12 +443,12 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: java-android
 
-    - run: ./gradlew --dependency-verification strict :android:build :android:assembleAndroidTest :android:lintDebug :android:packaging-test:assembleDebugAndroidTest :android:benchmarks:assembleReleaseAndroidTest -PandroidArchs=arm,arm64 -x :makeJniLibrariesDesktop | tee ./gradle-output.txt
+    - run: ./gradlew --dependency-verification strict --warning-mode fail :android:build :android:assembleAndroidTest :android:lintDebug :android:packaging-test:assembleDebugAndroidTest :android:benchmarks:assembleReleaseAndroidTest -PandroidArchs=arm,arm64 -x :makeJniLibrariesDesktop | tee ./gradle-output.txt
       working-directory: java
       shell: bash # Explicitly setting the shell turns on pipefail in GitHub Actions
 
@@ -460,7 +469,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -480,9 +489,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - run: echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+    - run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
 
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
         fetch-depth: 0
@@ -492,8 +501,6 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - run: cargo +stable install cbindgen
-
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
 
     - name: Restore cargo cache
@@ -504,15 +511,15 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: java-jvm
 
     - name: Verify that the JNI bindings are up to date
-      run: rust/bridge/jni/bin/gen_java_decl.py --verify
+      run: cargo run -p libsignal-jni-native_kt -- --verify
 
-    - run: ./gradlew --dependency-verification strict build -PskipAndroid
+    - run: ./gradlew --dependency-verification strict -Dorg.gradle.warning.mode=fail build dokkaGenerate -PskipAndroid
       working-directory: java
 
     - name: Save cargo cache
@@ -522,7 +529,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -530,11 +537,7 @@ jobs:
   node:
     name: Node
 
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      matrix:
-        os: [ubuntu-latest-4-cores, windows-latest-4-cores, macos-15-xlarge]
+    runs-on: ubuntu-latest-4-cores
 
     needs: changes
 
@@ -543,7 +546,7 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
 
@@ -557,55 +560,41 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: node
-
-    # install nasm compiler for boring
-    - name: Install nasm
-      if: startsWith(matrix.os, 'windows')
-      run: choco install nasm
-      shell: cmd
 
     - name: Install protoc
       run: ./bin/install_protoc_linux
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      if: startsWith(matrix.os, 'ubuntu-')
 
-    - run: choco install protoc
-      if: startsWith(matrix.os, 'windows-')
-
-    - run: brew install protobuf
-      if: startsWith(matrix.os, 'macos-')
-
-    - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4.0.2
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
       with:
         node-version-file: '.nvmrc'
 
+    - run: npm install -g pnpm
+
+    - run: pnpm ci
+      working-directory: node
+
     - name: Verify that the Node bindings are up to date
-      run: rust/bridge/node/bin/gen_ts_decl.py --verify
-      if: startsWith(matrix.os, 'ubuntu-')
+      run: cargo run -p libsignal-node-native_ts -- --verify
 
-    - run: npm ci
+    - run: pnpm run build
       working-directory: node
 
-    - run: npm run build
+    - run: pnpm run tsc
       working-directory: node
 
-    - run: npm run tsc
+    - run: pnpm run lint
       working-directory: node
 
-    - run: npm run lint
-      if: startsWith(matrix.os, 'ubuntu-')
+    - run: pnpm run format-check
       working-directory: node
 
-    - run: npm run format-check
-      if: startsWith(matrix.os, 'ubuntu-')
-      working-directory: node
-
-    - run: npm run test
+    - run: pnpm run test
       working-directory: node
 
     - name: Save cargo cache
@@ -615,7 +604,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -623,7 +612,7 @@ jobs:
   swift_package:
     name: Swift Package
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest-4-cores
 
     needs: changes
 
@@ -632,9 +621,11 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         submodules: recursive
+
+    - run: sudo apt-get install -U lld
 
     - run: rustup toolchain install "$(cat rust-toolchain)" --profile minimal
 
@@ -646,7 +637,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         job-name: swift-package
@@ -656,19 +647,16 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - run: cargo +stable install --version "$(cat .cbindgen-version)" --locked cbindgen
-
     - run: swift/verify_error_codes.sh
 
     - name: Build libsignal-ffi
       run: swift/build_ffi.sh -d -v --verify-ffi
 
     - name: Build Swift and run tests
-      run: swift test -v
-      working-directory: swift
+      run: swift test -v -Xswiftc -use-ld=lld
 
     - name: Build and run Swift benchmarks (in debug mode)
-      run: swift run -v Benchmarks --allow-debug-build
+      run: swift run -v -Xswiftc -use-ld=lld Benchmarks --allow-debug-build
       working-directory: swift/Benchmarks
 
     - name: Save cargo cache
@@ -678,7 +666,7 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         AWS_REGION: us-east-1
-        RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+        RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
         RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       with:
         key: ${{ steps['rust-cache'].outputs['cache-key'] }}
@@ -687,10 +675,9 @@ jobs:
 # See https://forums.swift.org/t/generate-documentation-failing-for-swift-6-pre-release/74534
 #    - name: Build Swift package documentation
 #      run: swift package plugin generate-documentation --analyze --warnings-as-errors
-#      working-directory: swift
 
-  swift_cocoapod:
-    name: Swift CocoaPod
+  swift_ios:
+    name: Swift iOS
 
     runs-on: macos-15-xlarge
 
@@ -701,10 +688,11 @@ jobs:
     timeout-minutes: 45
 
     env:
-      LIBSIGNAL_TESTING_ONLY_ACTIVE_ARCH: 1
+      # For Swift 6.2. Can be removed when advancing to the macos-26 runner.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app
 
     steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: recursive
 
@@ -728,18 +716,13 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_REGION: us-east-1
-          RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+          RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
           RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         with:
-          job-name: swift-cocoapod
+          job-name: swift-ios
 
-      - name: Build for aarch64-apple-ios-sim
-        run: swift/build_ffi.sh --release
-        env:
-          CARGO_BUILD_TARGET: aarch64-apple-ios-sim
-
-      - name: Run pod lint
-        run: pod lib lint --verbose --platforms=ios --skip-tests
+      - name: Build and test on an iOS simulator
+        run: swift/run_ios_tests.sh
 
       - name: Save cargo cache
         if: ${{ env.SHOULD_USE_CARGO_CACHE == 'true' }}
@@ -748,7 +731,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_REGION: us-east-1
-          RUNS_ON_S3_BUCKET_CACHE: libsignal-ci-cache
+          RUNS_ON_S3_BUCKET_CACHE: ${{ secrets.R2_BUCKET_NAME }}
           RUNS_ON_S3_BUCKET_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         with:
           key: ${{ steps['rust-cache'].outputs['cache-key'] }}

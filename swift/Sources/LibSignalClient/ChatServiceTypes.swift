@@ -119,6 +119,25 @@ public struct ChatRequest: Equatable, Sendable {
                 }
             }
         }
+
+        internal static func getNextGrpcMessageData(_ body: inout Data) -> Data {
+            var messageOffsets = SignalPairOfu32u32()
+            body.withBorrowed { body in
+                failOnError(
+                    signal_testing_fake_chat_remote_end_next_grpc_message(&messageOffsets, body, 0)
+                )
+            }
+            let message = body.prefix(Int(messageOffsets.second)).dropFirst(Int(messageOffsets.first))
+            body = body.dropFirst(Int(messageOffsets.second))
+            return message
+        }
+
+        internal func getSingleGrpcMessageData() -> Data {
+            var body = self.body
+            let result = InternalRequest.getNextGrpcMessageData(&body)
+            precondition(body.isEmpty, "message had trailing data, use getNextGrpcMessageData instead")
+            return result
+        }
         #endif
     }
 }

@@ -58,6 +58,7 @@ mod kyber768;
 #[cfg(feature = "mlkem1024")]
 mod mlkem1024;
 
+use std::fmt;
 use std::marker::PhantomData;
 
 use derive_where::derive_where;
@@ -90,7 +91,6 @@ trait Parameters {
     const PUBLIC_KEY_LENGTH: usize;
     const SECRET_KEY_LENGTH: usize;
     const CIPHERTEXT_LENGTH: usize;
-    #[cfg_attr(not(test), expect(dead_code))]
     const SHARED_SECRET_LENGTH: usize;
     fn generate<R: CryptoRng + ?Sized>(
         csprng: &mut R,
@@ -98,7 +98,7 @@ trait Parameters {
     fn encapsulate<R: CryptoRng + ?Sized>(
         pub_key: &KeyMaterial<Public>,
         csprng: &mut R,
-    ) -> std::result::Result<(SharedSecret, RawCiphertext), BadKEMKeyLength>;
+    ) -> std::result::Result<(SharedSecret, RawCiphertext), EncapsulateError>;
     fn decapsulate(
         secret_key: &KeyMaterial<Secret>,
         ciphertext: &[u8],
@@ -151,8 +151,11 @@ impl<T: Parameters> DynParameters for T {
         pub_key: &KeyMaterial<Public>,
         csprng: &mut dyn CryptoRng,
     ) -> Result<(Box<[u8]>, Box<[u8]>)> {
-        Self::encapsulate(pub_key, csprng).map_err(|BadKEMKeyLength| {
-            SignalProtocolError::BadKEMKeyLength(T::KEY_TYPE, pub_key.len())
+        Self::encapsulate(pub_key, csprng).map_err(|e| match e {
+            EncapsulateError::BadKeyLength => {
+                SignalProtocolError::BadKEMKeyLength(T::KEY_TYPE, pub_key.len())
+            }
+            EncapsulateError::BadKey => SignalProtocolError::BadKEMPublicKey(T::KEY_TYPE),
         })
     }
 
@@ -188,7 +191,11 @@ impl<const N: usize> ConstantLength for libcrux_ml_kem::MlKemCiphertext<N> {
 }
 
 /// Error returned from [`Parameters::encapsulate`].
-struct BadKEMKeyLength;
+enum EncapsulateError {
+    BadKeyLength,
+    /// The public key has the correct length but was rejected by the KEM's own validation.
+    BadKey,
+}
 
 /// Error returned from [`Parameters::decapsulate`].
 enum DecapsulateError {
@@ -302,6 +309,15 @@ impl<const SIZE: usize> From<libcrux_ml_kem::MlKemPrivateKey<SIZE>> for KeyMater
 pub struct Key<T: KeyKind> {
     key_type: KeyType,
     key_data: KeyMaterial<T>,
+}
+
+impl<T: KeyKind> fmt::Debug for Key<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Key")
+            .field("key_type", &self.key_type)
+            .field("bytes_len", &self.key_data.len())
+            .finish()
+    }
 }
 
 impl<T: KeyKind> Key<T> {
@@ -505,7 +521,7 @@ impl<'a> Ciphertext<'a> {
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng as _, TryRngCore as _};
+    use rand::TryRngCore as _;
 
     use super::*;
 
@@ -663,23 +679,74 @@ mod tests {
         assert_eq!(ss_for_recipient, ss_for_sender);
     }
 
+    /// Replaces the first coefficient of a serialized public key with 3329 (= q), which is out of
+    /// range and must be rejected by the FIPS 203 §7.2 modulus check.
+    fn with_unreduced_coefficient(public_key: &PublicKey) -> PublicKey {
+        let mut serialized = public_key.serialize().into_vec();
+        // Byte 0 is the key type; coefficients are packed as 12-bit little-endian values.
+        serialized[1] = 0x01;
+        serialized[2] = (serialized[2] & 0xF0) | 0x0D;
+        PublicKey::deserialize(&serialized).expect("only the length and type are checked here")
+    }
+
+    fn assert_rejects_unreduced_public_key(key_type: KeyType) {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let kp = KeyPair::generate(key_type, &mut rng);
+        let bad_key = with_unreduced_coefficient(&kp.public_key);
+        let err = bad_key
+            .encapsulate(&mut rng)
+            .expect_err("unreduced public key should be rejected");
+        assert!(
+            matches!(err, SignalProtocolError::BadKEMPublicKey(t) if t == key_type),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_kyber1024_rejects_unreduced_public_key() {
+        assert_rejects_unreduced_public_key(KeyType::Kyber1024);
+    }
+
+    #[cfg(feature = "kyber768")]
+    #[test]
+    fn test_kyber768_rejects_unreduced_public_key() {
+        assert_rejects_unreduced_public_key(KeyType::Kyber768);
+    }
+
+    #[cfg(feature = "mlkem1024")]
+    #[test]
+    fn test_mlkem1024_rejects_unreduced_public_key() {
+        assert_rejects_unreduced_public_key(KeyType::MLKEM1024);
+    }
+
     #[test]
     fn test_dyn_parameters_consts() {
-        assert_eq!(
-            kyber1024::Parameters::SECRET_KEY_LENGTH,
-            kyber1024::Parameters.secret_key_length()
-        );
-        assert_eq!(
-            kyber1024::Parameters::PUBLIC_KEY_LENGTH,
-            kyber1024::Parameters.public_key_length()
-        );
-        assert_eq!(
-            kyber1024::Parameters::CIPHERTEXT_LENGTH,
-            kyber1024::Parameters.ciphertext_length()
-        );
-        assert_eq!(
-            kyber1024::Parameters::SHARED_SECRET_LENGTH,
-            kyber1024::Parameters.shared_secret_length()
-        );
+        fn assert_parameters<T: Parameters>(key_type: KeyType) {
+            assert_eq!(T::KEY_TYPE, key_type);
+            assert_eq!(
+                T::SECRET_KEY_LENGTH,
+                key_type.parameters().secret_key_length()
+            );
+            assert_eq!(
+                T::PUBLIC_KEY_LENGTH,
+                key_type.parameters().public_key_length()
+            );
+            assert_eq!(
+                T::CIPHERTEXT_LENGTH,
+                key_type.parameters().ciphertext_length()
+            );
+            assert_eq!(
+                T::SHARED_SECRET_LENGTH,
+                key_type.parameters().shared_secret_length()
+            );
+        }
+
+        assert_parameters::<kyber1024::Parameters>(KeyType::Kyber1024);
+
+        #[cfg(feature = "kyber768")]
+        assert_parameters::<kyber768::Parameters>(KeyType::Kyber768);
+
+        #[cfg(feature = "mlkem1024")]
+        assert_parameters::<mlkem1024::Parameters>(KeyType::MLKEM1024);
     }
 }

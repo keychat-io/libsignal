@@ -4,6 +4,8 @@
 //
 
 import type { ReadonlyDeep } from 'type-fest';
+import type { Bytes } from '@signalapp/types';
+
 import * as Native from './Native.js';
 import {
   cdsiLookup,
@@ -19,14 +21,44 @@ import {
   ProvisioningConnection,
   ProvisioningConnectionListener,
 } from './net/Chat.js';
-import { RegistrationService } from './net/Registration.js';
+import {
+  RegisterAccountResponse,
+  RegisterAccountWithoutNumberArgs,
+  RegistrationService,
+  ReregisterAccountArgs,
+  ReregisterAccountWithoutNumberArgs,
+} from './net/Registration.js';
+import { Svr2 } from './net/Svr2.js';
 import { SvrB } from './net/SvrB.js';
 import { BridgedStringMap, newNativeHandle } from './internal.js';
 export * from './net/CDSI.js';
 export * from './net/Chat.js';
+
+export * from './net/chat/AuthAccountsService.js';
+export * from './net/chat/AuthBackupsService.js';
+export * from './net/chat/AuthDevicesService.js';
+export * from './net/chat/AuthDonationsService.js';
+export * from './net/chat/AuthKeysService.js';
+export * from './net/chat/AuthMessagesService.js';
+export * from './net/chat/AuthPaymentsService.js';
+export * from './net/chat/AuthProfilesService.js';
+export * from './net/chat/AuthRemoteConfigurationService.js';
+export * from './net/chat/AuthStickersService.js';
+export * from './net/chat/AuthUsernamesService.js';
+export * from './net/chat/Profile.js';
+export * from './net/chat/PurchaseTypes.js';
+export * from './net/chat/UnauthBackupsService.js';
+export * from './net/chat/UnauthCallQualityService.js';
+export * from './net/chat/UnauthCredentialsService.js';
+export * from './net/chat/UnauthKeysService.js';
+export * from './net/chat/UnauthLoginPurchaseService.js';
 export * from './net/chat/UnauthMessagesService.js';
+export * from './net/chat/UnauthProfilesService.js';
+export * from './net/chat/UnauthSubscriptionsService.js';
 export * from './net/chat/UnauthUsernamesService.js';
+
 export * from './net/Registration.js';
+export * from './net/Svr2.js';
 export * from './net/SvrB.js';
 
 // This must match the libsignal-bridge Rust enum of the same name.
@@ -58,7 +90,7 @@ export type ChatRequest = Readonly<{
   verb: string;
   path: string;
   headers: ReadonlyArray<[string, string]>;
-  body?: Uint8Array;
+  body?: Bytes;
   timeoutMillis?: number;
 }>;
 
@@ -107,7 +139,8 @@ export type NetConstructorOptions = Readonly<
       TESTING_localServer_cdsiPort: number;
       TESTING_localServer_svr2Port: number;
       TESTING_localServer_svrBPort: number;
-      TESTING_localServer_rootCertificateDer: Uint8Array;
+      TESTING_localServer_rootCertificateDer: Bytes;
+      TESTING_localServer_httpVersion?: 1 | 2;
     }
 >;
 
@@ -161,7 +194,8 @@ export class Net {
           options.TESTING_localServer_cdsiPort,
           options.TESTING_localServer_svr2Port,
           options.TESTING_localServer_svrBPort,
-          options.TESTING_localServer_rootCertificateDer
+          options.TESTING_localServer_rootCertificateDer,
+          options.TESTING_localServer_httpVersion ?? 1
         )
       );
     } else {
@@ -311,6 +345,65 @@ export class Net {
   }
 
   /**
+   * Re-registers an account that has a phone number.
+   *
+   * Uses the account's recovery password to authenticate instead of a
+   * verification session, so there is no session to create or resume.
+   */
+  public async reregisterAccount(
+    args: Readonly<ReregisterAccountArgs>
+  ): Promise<RegisterAccountResponse> {
+    return RegistrationService.reregisterAccount(
+      {
+        connectionManager: this._connectionManager,
+        tokioAsyncContext: this.asyncContext,
+      },
+      args
+    );
+  }
+
+  /**
+   * Registers a new account that has no phone number.
+   *
+   * No PNI keys are accepted here, since the account has no phone number to
+   * associate them with.
+   *
+   * `accountAttributes.recoveryPassword` must not be empty: a recovery
+   * password is the only way an account with no phone number can ever be
+   * recovered.
+   */
+  public async registerAccountWithoutNumber(
+    args: Readonly<RegisterAccountWithoutNumberArgs>
+  ): Promise<RegisterAccountResponse> {
+    return RegistrationService.registerAccountWithoutNumber(
+      {
+        connectionManager: this._connectionManager,
+        tokioAsyncContext: this.asyncContext,
+      },
+      args
+    );
+  }
+
+  /**
+   * Re-registers an account that has no phone number, identified by its ACI.
+   *
+   * The counterpart to {@link Net.reregisterAccount} for an account with no
+   * phone number. No PNI keys are accepted here; libsignal generates the PNI
+   * material the server requires and then discards.
+   */
+  public async reregisterAccountWithoutNumber(
+    args: Readonly<ReregisterAccountWithoutNumberArgs>
+  ): Promise<RegisterAccountResponse> {
+    return RegistrationService.reregisterAccountWithoutNumber(
+      {
+        connectionManager: this._connectionManager,
+        tokioAsyncContext: this.asyncContext,
+      },
+      args
+    );
+  }
+
+  /**
    * Enables/disables IPv6 for all new connections (until changed).
    *
    * The flag is `true` by default.
@@ -443,8 +536,10 @@ export class Net {
     // This does not distinguish between "https://proxy.example" and "https://@proxy.example".
     // This could be done by manually checking `url.href`.
     // But until someone complains about it, let's not worry about it.
-    const username = url.username != '' ? url.username : undefined;
-    const password = url.password != '' ? url.password : undefined;
+    const username =
+      url.username != '' ? decodeURIComponent(url.username) : undefined;
+    const password =
+      url.password != '' ? decodeURIComponent(url.password) : undefined;
 
     const host = url.hostname;
     const port = url.port != '' ? Number.parseInt(url.port, 10) : undefined;
@@ -524,11 +619,11 @@ export class Net {
    * @param buildVariant The build variant (BuildVariant.Production or BuildVariant.Beta) that determines which remote config keys to use.
    */
   setRemoteConfig(
-    remoteConfig: ReadonlyMap<string, string>,
+    remoteConfig: ReadonlyMap<(typeof REMOTE_CONFIG_KEYS)[number], string>,
     buildVariant: BuildVariant
   ): void;
   setRemoteConfig(
-    remoteConfig: ReadonlyMap<string, string>,
+    remoteConfig: ReadonlyMap<(typeof REMOTE_CONFIG_KEYS)[number], string>,
     buildVariant: BuildVariant = BuildVariant.Production
   ): void {
     Native.ConnectionManager_set_remote_config(
@@ -579,5 +674,22 @@ export class Net {
       ? Environment.Staging
       : this.options.env;
     return new SvrB(this.asyncContext, this._connectionManager, auth, env);
+  }
+
+  /**
+   * Returns an SVR2 service instance for this network configuration.
+   *
+   * SVR2 stores a small piece of data protected by a pin in a secure enclave.
+   * See {@link Svr2} for the storage and restore protocols.
+   *
+   * @param auth The authentication credentials to use when connecting to the SVR2 server.
+   * @returns An Svr2 service instance configured for this network environment.
+   * @see {@link Svr2}
+   */
+  svr2(auth: Readonly<ServiceAuth>): Svr2 {
+    const env = this.options.localTestServer
+      ? Environment.Staging
+      : this.options.env;
+    return new Svr2(this.asyncContext, this._connectionManager, auth, env);
   }
 }

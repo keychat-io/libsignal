@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 
-import { TokioAsyncContext } from '../net.js';
+import type { Bytes } from '@signalapp/types';
+import assert from 'node:assert';
+
+import type { TokioAsyncContext } from '../net.js';
 import * as Native from '../Native.js';
 import { newNativeHandle } from '../internal.js';
 import { FakeChatRemoteEnd } from '../Native.js';
-
-import assert from 'node:assert';
 
 export class InternalRequest implements Native.Wrapper<Native.HttpRequest> {
   readonly _nativeHandle: Native.HttpRequest;
@@ -36,7 +37,7 @@ export class InternalRequest implements Native.Wrapper<Native.HttpRequest> {
     );
   }
 
-  public get body(): Uint8Array {
+  public get body(): Bytes {
     return Native.TESTING_ChatRequestGetBody(this);
   }
 }
@@ -46,10 +47,13 @@ export type ServerResponse = {
   status: number;
   message?: string;
   headers?: string[];
-  body?: Uint8Array;
+  body?: Bytes;
 };
 
 export class FakeChatRemote {
+  public static FAKE_AUTH_CONNECT_SELF_UUID: string =
+    'ffffffff-ffff-ffff-ffff-ffffffffffff';
+
   constructor(
     private asyncContext: TokioAsyncContext,
     readonly _nativeHandle: FakeChatRemoteEnd
@@ -98,15 +102,62 @@ export class FakeChatRemote {
     Native.TESTING_FakeChatRemoteEnd_SendServerResponse(this, nativeResponse);
   }
 
-  public sendRawServerResponse(bytes: Uint8Array): void {
+  public sendRawServerResponse(bytes: Bytes): void {
     Native.TESTING_FakeChatRemoteEnd_SendRawServerResponse(this, bytes);
   }
 
-  public sendRawServerRequest(bytes: Uint8Array): void {
+  public sendRawServerRequest(bytes: Bytes): void {
     Native.TESTING_FakeChatRemoteEnd_SendRawServerRequest(this, bytes);
   }
 
   public injectConnectionInterrupted(): void {
     Native.TESTING_FakeChatRemoteEnd_InjectConnectionInterrupted(this);
+  }
+
+  public async receiveIncomingGrpcRequest(): Promise<InternalRequest | null> {
+    const nativeRequest =
+      await Native.TESTING_FakeChatRemoteEnd_ReceiveIncomingGrpcRequest(
+        this.asyncContext,
+        this
+      );
+    if (nativeRequest === null) {
+      return null;
+    }
+    return new InternalRequest(nativeRequest);
+  }
+
+  public async assertReceiveIncomingGrpcRequest(): Promise<InternalRequest> {
+    const request = await this.receiveIncomingGrpcRequest();
+    assert(request !== null, 'Cannot reply to the request that is null');
+    return request;
+  }
+
+  public sendRawGrpcReplyTo(
+    request: InternalRequest,
+    response: Bytes | Native.GrpcTestCaseBridgedResponse
+  ): Promise<void> {
+    if (response instanceof Uint8Array) {
+      const nativeResponse = newNativeHandle(
+        Native.TESTING_FakeChatResponse_Create(
+          request.requestId,
+          200,
+          '',
+          [],
+          response
+        )
+      );
+      return Native.TESTING_FakeChatRemoteEnd_SendServerGrpcResponse(
+        this.asyncContext,
+        this,
+        nativeResponse
+      );
+    } else {
+      return Native.TESTING_FakeChatRemoteEnd_SendServerGrpcTestCaseResponse(
+        this.asyncContext,
+        this,
+        request.requestId,
+        newNativeHandle(response)
+      );
+    }
   }
 }

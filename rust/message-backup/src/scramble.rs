@@ -16,10 +16,16 @@ use zkgroup::receipts::ReceiptCredentialPresentation;
 
 use crate::backup::MY_STORY_UUID;
 use crate::proto::backup as proto;
+use crate::visit::Visit;
 
 mod randomize;
 use randomize::*;
 
+/// Scrambles a backup by visiting each of its protobuf messages.
+///
+/// The backup protobuf message types implement [`Visit`] with `Scrambler` as the visitor. In general
+/// any `string` or `bytes` fields are scrambled in *some* way (usually by randomization), most
+/// integers and enums are left intact (explicitly ignored), and sub-messages are recursed into.
 pub struct Scrambler {
     rng: rand::rngs::StdRng,
     e164s: intmap::IntMap<u64, u64>,
@@ -139,40 +145,6 @@ fn scramble_content_type(content_type: &mut String) {
     }
 }
 
-/// A generic trait for visiting with state.
-///
-/// The backup protobuf message types implement this with [`Scrambler`] as the visitor. In general
-/// any `string` or `bytes` fields are scrambled in *some* way (usually by randomization), most
-/// integers and enums are left intact (explicitly ignored), and sub-messages are recursed into.
-///
-/// Note that `oneof`s are handled in the parent type rather than as a distinct impl of `Visit`.
-/// This is purely a stylistic choice for slightly more compact code; both ways would work.
-///
-/// There's no built-in traversal here, for a few reasons:
-/// - It makes it clearer that a scrambler is supposed to act on or ignore every field explicitly.
-/// - If there's ever a reason for scrambling to *not* recurse into a field, it's easier to do so.
-///
-/// But if we ever want another kind of stateful visitor, we may decide to revisit that decision.
-pub trait Visit<T> {
-    fn accept(&mut self, visitor: &mut T);
-}
-
-/// Recurse into a possibly-absent sub-message.
-impl<T: Visit<Scrambler>> Visit<Scrambler> for protobuf::MessageField<T> {
-    fn accept(&mut self, visitor: &mut Scrambler) {
-        if let Some(x) = self.as_mut() {
-            x.accept(visitor);
-        }
-    }
-}
-
-/// Recurse into a `repeated` sub-message.
-impl<T: Visit<Scrambler>> Visit<Scrambler> for Vec<T> {
-    fn accept(&mut self, visitor: &mut Scrambler) {
-        self.iter_mut().for_each(|x| x.accept(visitor));
-    }
-}
-
 impl Visit<Scrambler> for proto::BackupInfo {
     fn accept(&mut self, visitor: &mut Scrambler) {
         let Self {
@@ -204,7 +176,9 @@ impl Visit<Scrambler> for proto::Frame {
                 Item::Recipient(item) => item.accept(visitor),
                 Item::Chat(item) => item.accept(visitor),
                 Item::ChatItem(item) => item.accept(visitor),
-                Item::StickerPack(item) => item.accept(visitor),
+                Item::InstalledStickerPack(item) => item.accept(visitor),
+                Item::HiddenStickerPack(item) => item.accept(visitor),
+                Item::FavoriteStickerList(item) => item.accept(visitor),
                 Item::AdHocCall(item) => item.accept(visitor),
                 Item::NotificationProfile(item) => item.accept(visitor),
                 Item::ChatFolder(item) => item.accept(visitor),
@@ -228,8 +202,9 @@ impl Visit<Scrambler> for proto::AccountData {
             svrPin,
             bioText,
             bioEmoji,
-            special_fields: _,
             androidSpecificSettings: _,
+            iosSpecificSettings: _,
+            special_fields: _,
         } = self;
 
         profileKey.randomize(&mut visitor.rng);
@@ -310,6 +285,16 @@ impl Visit<Scrambler> for proto::account_data::AccountSettings {
             screenLockTimeoutMinutes: _,
             pinReminders: _,
             allowSealedSenderFromAnyone: _,
+            allowAutomaticKeyVerification: _,
+            hasSeenAdminDeleteEducationDialog: _,
+            unreadBadgeType: _,
+            includeMutedChatsInBadge: _,
+            reactionNotifications: _,
+            notifyForCallsIfMuted: _,
+            notifyForMentionsIfMuted: _,
+            notifyForRepliesIfMuted: _,
+            showUnreadReminders: _,
+            notifyWhenContactJoins: _,
             special_fields: _,
         } = self;
 
@@ -358,6 +343,8 @@ impl Visit<Scrambler> for proto::FilePointer {
             caption,
             blurHash,
             locatorInfo,
+            audioWaveform,
+            audioDurationSeconds: _,
             special_fields: _,
         } = self;
 
@@ -366,6 +353,7 @@ impl Visit<Scrambler> for proto::FilePointer {
         fileName.randomize(&mut visitor.rng);
         caption.randomize(&mut visitor.rng);
         blurHash.randomize(&mut visitor.rng);
+        audioWaveform.randomize(&mut visitor.rng);
 
         if let Some(loc) = locatorInfo.as_mut() {
             loc.accept(visitor);
@@ -460,6 +448,7 @@ impl Visit<Scrambler> for proto::Recipient {
                 Destination::Self_(dest) => dest.accept(visitor),
                 Destination::ReleaseNotes(dest) => dest.accept(visitor),
                 Destination::CallLink(dest) => dest.accept(visitor),
+                Destination::DeletedContact(dest) => dest.accept(visitor),
             }
         }
     }
@@ -473,7 +462,9 @@ impl Visit<Scrambler> for proto::Contact {
             username,
             e164,
             blocked: _,
+            blockedAtTimestamp: _,
             visibility: _,
+            hiddenAtTimestamp: _,
             profileKey,
             profileSharing: _,
             profileGivenName,
@@ -481,8 +472,10 @@ impl Visit<Scrambler> for proto::Contact {
             hideStory: _,
             identityKey,
             identityState: _,
+            keyTransparencyData,
             registration,
             nickname,
+            sharedName,
             systemGivenName,
             systemFamilyName,
             systemNickname,
@@ -526,10 +519,12 @@ impl Visit<Scrambler> for proto::Contact {
         }
 
         nickname.accept(visitor);
+        sharedName.accept(visitor);
         systemGivenName.randomize(&mut visitor.rng);
         systemFamilyName.randomize(&mut visitor.rng);
         systemNickname.randomize(&mut visitor.rng);
         note.randomize(&mut visitor.rng);
+        keyTransparencyData.randomize(&mut visitor.rng);
     }
 }
 
@@ -569,7 +564,9 @@ impl Visit<Scrambler> for proto::Group {
             storySendMode: _,
             snapshot,
             blocked: _,
+            blockedAtTimestamp: _,
             avatarColor: _,
+            deletedTombstone: _,
             special_fields: _,
         } = self;
         masterKey.randomize(&mut visitor.rng);
@@ -592,8 +589,9 @@ impl Visit<Scrambler> for proto::group::GroupSnapshot {
             membersPendingProfileKey,
             membersPendingAdminApproval,
             inviteLinkPassword,
-            announcements_only: _,
-            members_banned,
+            announcementsOnly: _,
+            membersBanned,
+            terminated: _,
             special_fields: _,
         } = self;
         title.accept(visitor);
@@ -607,7 +605,7 @@ impl Visit<Scrambler> for proto::group::GroupSnapshot {
         membersPendingProfileKey.accept(visitor);
         membersPendingAdminApproval.accept(visitor);
         inviteLinkPassword.randomize(&mut visitor.rng);
-        members_banned.accept(visitor);
+        membersBanned.accept(visitor);
     }
 }
 
@@ -636,6 +634,7 @@ impl Visit<Scrambler> for proto::group::AccessControl {
             attributes: _,
             members: _,
             addFromInviteLink: _,
+            memberLabel: _,
             special_fields: _,
         } = self;
     }
@@ -647,9 +646,17 @@ impl Visit<Scrambler> for proto::group::Member {
             userId,
             role: _,
             joinedAtVersion: _,
+            labelEmoji,
+            labelString,
             special_fields: _,
         } = self;
         visitor.replace_service_id(userId);
+        if !labelEmoji.is_empty() {
+            *labelEmoji = REPLACEMENT_EMOJI.to_string();
+        }
+        if !labelString.is_empty() {
+            labelString.randomize(&mut visitor.rng);
+        }
     }
 }
 
@@ -737,11 +744,16 @@ impl Visit<Scrambler> for proto::ReleaseNotes {
     }
 }
 
+impl Visit<Scrambler> for proto::DeletedContact {
+    fn accept(&mut self, _visitor: &mut Scrambler) {
+        let Self { special_fields: _ } = self;
+    }
+}
+
 impl Visit<Scrambler> for proto::CallLink {
     fn accept(&mut self, visitor: &mut Scrambler) {
         let Self {
             rootKey,
-            epoch,
             adminKey,
             name,
             restrictions: _,
@@ -749,7 +761,6 @@ impl Visit<Scrambler> for proto::CallLink {
             special_fields: _,
         } = self;
         rootKey.randomize(&mut visitor.rng);
-        epoch.randomize(&mut visitor.rng);
         adminKey.randomize(&mut visitor.rng);
         name.randomize(&mut visitor.rng);
     }
@@ -766,6 +777,10 @@ impl Visit<Scrambler> for proto::Chat {
             muteUntilMs: _,
             markedUnread: _,
             dontNotifyForMentionsIfMuted: _,
+            notifyForCallsIfMuted: _,
+            notifyForMentionsIfMuted: _,
+            notifyForRepliesIfMuted: _,
+            showUnreadReminders: _,
             style,
             expireTimerVersion: _,
             special_fields: _,
@@ -819,6 +834,7 @@ impl Visit<Scrambler> for proto::ChatItem {
                 Item::ViewOnceMessage(item) => item.accept(visitor),
                 Item::DirectStoryReplyMessage(item) => item.accept(visitor),
                 Item::Poll(item) => item.accept(visitor),
+                Item::AdminDeletedMessage(item) => item.accept(visitor),
             }
         }
     }
@@ -963,6 +979,7 @@ impl Visit<Scrambler> for proto::Quote {
             text,
             attachments,
             type_: _,
+            privateReplyDescriptor: _,
             special_fields: _,
         } = self;
 
@@ -1110,6 +1127,9 @@ impl Visit<Scrambler> for proto::ContactAttachment {
             address,
             avatar,
             organization,
+            aci,
+            nickname,
+            note,
             special_fields: _,
         } = self;
         name.accept(visitor);
@@ -1118,6 +1138,21 @@ impl Visit<Scrambler> for proto::ContactAttachment {
         address.accept(visitor);
         avatar.accept(visitor);
         organization.randomize(&mut visitor.rng);
+        visitor.replace_service_id(aci);
+        nickname.accept(visitor);
+        note.randomize(&mut visitor.rng);
+    }
+}
+
+impl Visit<Scrambler> for proto::contact_attachment::SignalNickname {
+    fn accept(&mut self, visitor: &mut Scrambler) {
+        let Self {
+            given,
+            family,
+            special_fields: _,
+        } = self;
+        given.randomize(&mut visitor.rng);
+        family.randomize(&mut visitor.rng);
     }
 }
 
@@ -1296,6 +1331,7 @@ impl Visit<Scrambler> for proto::group_change_chat_update::Update {
                 Update::GroupAvatarUpdate(update) => update.accept(visitor),
                 Update::GroupDescriptionUpdate(update) => update.accept(visitor),
                 Update::GroupMembershipAccessLevelChangeUpdate(update) => update.accept(visitor),
+                Update::GroupMemberLabelAccessLevelChangeUpdate(update) => update.accept(visitor),
                 Update::GroupAttributesAccessLevelChangeUpdate(update) => update.accept(visitor),
                 Update::GroupAnnouncementOnlyChangeUpdate(update) => update.accept(visitor),
                 Update::GroupAdminStatusUpdate(update) => update.accept(visitor),
@@ -1324,6 +1360,7 @@ impl Visit<Scrambler> for proto::group_change_chat_update::Update {
                 Update::GroupV2MigrationDroppedMembersUpdate(update) => update.accept(visitor),
                 Update::GroupSequenceOfRequestsAndCancelsUpdate(update) => update.accept(visitor),
                 Update::GroupExpirationTimerUpdate(update) => update.accept(visitor),
+                Update::GroupTerminateChangeUpdate(update) => update.accept(visitor),
             }
         }
     }
@@ -1407,6 +1444,19 @@ impl Visit<Scrambler> for proto::GroupMembershipAccessLevelChangeUpdate {
     }
 }
 
+impl Visit<Scrambler> for proto::GroupMemberLabelAccessLevelChangeUpdate {
+    fn accept(&mut self, visitor: &mut Scrambler) {
+        let Self {
+            updaterAci,
+            accessLevel: _,
+            special_fields: _,
+        } = self;
+        if let Some(updater) = updaterAci {
+            visitor.replace_service_id(updater);
+        }
+    }
+}
+
 impl Visit<Scrambler> for proto::GroupAttributesAccessLevelChangeUpdate {
     fn accept(&mut self, visitor: &mut Scrambler) {
         let Self {
@@ -1463,6 +1513,7 @@ impl Visit<Scrambler> for proto::GroupMemberRemovedUpdate {
         let Self {
             removerAci,
             removedAci,
+            deleteData: _,
             special_fields: _,
         } = self;
         if let Some(remover) = removerAci {
@@ -1761,6 +1812,19 @@ impl Visit<Scrambler> for proto::GroupExpirationTimerUpdate {
     }
 }
 
+impl Visit<Scrambler> for proto::GroupTerminateChangeUpdate {
+    fn accept(&mut self, visitor: &mut Scrambler) {
+        let Self {
+            updaterAci,
+            deleteData: _,
+            special_fields: _,
+        } = self;
+        if let Some(updater) = updaterAci {
+            visitor.replace_service_id(updater);
+        }
+    }
+}
+
 impl Visit<Scrambler> for proto::ExpirationTimerChatUpdate {
     fn accept(&mut self, _visitor: &mut Scrambler) {
         let Self {
@@ -1843,6 +1907,7 @@ impl Visit<Scrambler> for proto::LearnedProfileChatUpdate {
             match name {
                 PreviousName::E164(e164) => visitor.replace_e164(e164),
                 PreviousName::Username(username) => *username = visitor.next_username(),
+                PreviousName::SharedName(shared_name) => shared_name.randomize(&mut visitor.rng),
             }
         }
     }
@@ -2028,6 +2093,30 @@ impl Visit<Scrambler> for proto::StickerPack {
     }
 }
 
+impl Visit<Scrambler> for proto::FavoriteStickerList {
+    fn accept(&mut self, visitor: &mut Scrambler) {
+        let Self {
+            favoriteSticker,
+            special_fields: _,
+        } = self;
+        favoriteSticker.accept(visitor);
+    }
+}
+
+impl Visit<Scrambler> for proto::favorite_sticker_list::FavoriteSticker {
+    fn accept(&mut self, visitor: &mut Scrambler) {
+        let Self {
+            packId,
+            packKey,
+            stickerId: _,
+            favoritedAtTimestamp: _,
+            special_fields: _,
+        } = self;
+        packId.randomize(&mut visitor.rng);
+        packKey.randomize(&mut visitor.rng);
+    }
+}
+
 impl Visit<Scrambler> for proto::AdHocCall {
     fn accept(&mut self, _visitor: &mut Scrambler) {
         let Self {
@@ -2138,6 +2227,15 @@ impl Visit<Scrambler> for proto::PinMessageUpdate {
         let Self {
             targetSentTimestamp: _,
             authorId: _,
+            special_fields: _,
+        } = self;
+    }
+}
+
+impl Visit<Scrambler> for proto::AdminDeletedMessage {
+    fn accept(&mut self, _visitor: &mut Scrambler) {
+        let Self {
+            adminId: _,
             special_fields: _,
         } = self;
     }
