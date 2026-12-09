@@ -373,6 +373,7 @@ impl SessionState {
             sender_ratchet_key_private: vec![],
             chain_key: Some(chain_key),
             message_keys: vec![],
+            keychat_address_seed: vec![],
         };
 
         self.session.receiver_chains.push(chain);
@@ -404,9 +405,17 @@ impl SessionState {
             sender_ratchet_key_private: sender.private_key.serialize().to_vec(),
             chain_key: Some(chain_key),
             message_keys: vec![],
+            keychat_address_seed: vec![],
         };
 
         self.session.sender_chain = Some(new_chain);
+    }
+
+    /// Set the initial PQXDH sender-chain address seed.
+    pub(crate) fn set_sender_chain_address_seed(&mut self, seed: &[u8; 32]) {
+        if let Some(chain) = self.session.sender_chain.as_mut() {
+            chain.keychat_address_seed = seed.to_vec();
+        }
     }
 
     pub(crate) fn with_sender_chain(mut self, sender: &KeyPair, next_chain_key: &ChainKey) -> Self {
@@ -451,6 +460,7 @@ impl SessionState {
                 sender_ratchet_key_private: vec![],
                 chain_key: Some(chain_key),
                 message_keys: vec![],
+                keychat_address_seed: vec![],
             },
             Some(mut c) => {
                 c.chain_key = Some(chain_key);
@@ -829,6 +839,44 @@ impl SessionRecord {
             .map(|chain| chain.key()[..].into()))
     }
 
+    /// Keychat's address seed for the current sending ratchet chain, if present.
+    ///
+    /// A missing session, missing chain, or unset seed returns `None`.
+    /// An invalid stored seed length returns an error.
+    pub fn sender_chain_address_seed(&self) -> Result<Option<[u8; 32]>, SignalProtocolError> {
+        let chain = self
+            .current_session
+            .as_ref()
+            .and_then(|session| session.session.sender_chain.as_ref());
+        Self::chain_address_seed(chain)
+    }
+
+    /// Keychat's address seed for the most recently added receiving ratchet chain.
+    ///
+    /// A missing session, missing chain, or unset seed returns `None`.
+    /// An invalid stored seed length returns an error. Older receiving chains
+    /// are not searched even when the latest chain has no seed.
+    pub fn latest_receiver_chain_address_seed(
+        &self,
+    ) -> Result<Option<[u8; 32]>, SignalProtocolError> {
+        let chain = self
+            .current_session
+            .as_ref()
+            .and_then(|session| session.session.receiver_chains.last());
+        Self::chain_address_seed(chain)
+    }
+
+    fn chain_address_seed(
+        chain: Option<&session_structure::Chain>,
+    ) -> Result<Option<[u8; 32]>, SignalProtocolError> {
+        match chain.map(|chain| chain.keychat_address_seed.as_slice()) {
+            None | Some([]) => Ok(None),
+            Some(seed) => Ok(Some(seed.try_into().map_err(|_| {
+                InvalidSessionError("invalid Keychat address seed length")
+            })?)),
+        }
+    }
+
     pub fn get_sender_chain_key_bytes(&self) -> Result<Vec<u8>, SignalProtocolError> {
         Ok(self
             .active_session()
@@ -1017,4 +1065,59 @@ impl SessionRecord {
 pub(crate) enum SessionLocation {
     Current,
     Archived(usize),
+}
+
+#[cfg(test)]
+mod keychat_address_seed_tests {
+    use super::*;
+
+    #[test]
+    fn keychat_address_seed_accessors_validate_storage() -> Result<(), SignalProtocolError> {
+        let fresh = SessionRecord::new_fresh();
+        assert_eq!(fresh.sender_chain_address_seed()?, None);
+        assert_eq!(fresh.latest_receiver_chain_address_seed()?, None);
+
+        let chain = |seed: Vec<u8>| session_structure::Chain {
+            keychat_address_seed: seed,
+            ..Default::default()
+        };
+        let record = |sender_chain, receiver_chains| {
+            SessionRecord::new(SessionState::from_session_structure(SessionStructure {
+                sender_chain,
+                receiver_chains,
+                ..Default::default()
+            }))
+        };
+        let missing = record(None, vec![]);
+        assert_eq!(missing.sender_chain_address_seed()?, None);
+        assert_eq!(missing.latest_receiver_chain_address_seed()?, None);
+        let unset = record(Some(chain(vec![])), vec![chain(vec![1; 32]), chain(vec![])]);
+        assert_eq!(unset.sender_chain_address_seed()?, None);
+        assert_eq!(unset.latest_receiver_chain_address_seed()?, None);
+
+        let populated = record(
+            Some(chain(vec![2; 32])),
+            vec![chain(vec![3; 32]), chain(vec![4; 32])],
+        );
+        let populated = SessionRecord::deserialize(&populated.serialize()?)?;
+        assert_eq!(populated.sender_chain_address_seed()?, Some([2; 32]));
+        assert_eq!(
+            populated.latest_receiver_chain_address_seed()?,
+            Some([4; 32])
+        );
+
+        for len in [31, 33] {
+            let invalid = record(Some(chain(vec![5; len])), vec![chain(vec![6; len])]);
+            assert!(matches!(
+                invalid.sender_chain_address_seed(),
+                Err(SignalProtocolError::InvalidSessionStructure(_))
+            ));
+            assert!(matches!(
+                invalid.latest_receiver_chain_address_seed(),
+                Err(SignalProtocolError::InvalidSessionStructure(_))
+            ));
+        }
+
+        Ok(())
+    }
 }

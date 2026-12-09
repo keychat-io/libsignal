@@ -30,6 +30,9 @@ message SessionStructure {
     }
 
     repeated MessageKey message_keys = 4;
+
+    // Keychat receive-address v2 seed for this DH chain (PQXDH only).
+    bytes keychat_address_seed = 100;
   }
 
   message PendingPreKey {

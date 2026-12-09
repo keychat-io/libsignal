@@ -15,6 +15,7 @@
 use rand::{CryptoRng, Rng};
 
 use crate::proto::storage::{SessionStructure, session_structure};
+use crate::protocol::CIPHERTEXT_MESSAGE_PRE_KYBER_VERSION;
 use crate::ratchet::{ChainKey, MessageKeyGenerator, RootKey};
 use crate::state::InvalidSessionError;
 use crate::{
@@ -34,6 +35,7 @@ pub(crate) struct RatchetState {
     pub sender_chain: Option<SenderChain>,
     pub receiver_chains: Vec<session_structure::Chain>,
     pub previous_counter: u32,
+    keychat_address_v2: bool,
     /// Maximum number of messages we'll skip ahead in a single chain.
     /// Set to `consts::MAX_FORWARD_JUMPS` for normal sessions,
     /// `usize::MAX` for self-sessions (note-to-self), following the
@@ -47,6 +49,7 @@ pub(crate) struct RatchetState {
 pub(crate) struct SenderChain {
     pub ratchet_key: KeyPair,
     pub chain_key: ChainKey,
+    keychat_address_seed: Vec<u8>,
 }
 
 // Receiver chains are stored as raw `session_structure::Chain` protobuf in
@@ -90,6 +93,8 @@ impl RatchetState {
             sender_chain,
             receiver_chains,
             previous_counter: session.previous_counter,
+            keychat_address_v2: session.session_version
+                > u32::from(CIPHERTEXT_MESSAGE_PRE_KYBER_VERSION),
             max_forward_jumps: if self_session {
                 usize::MAX
             } else {
@@ -108,6 +113,7 @@ impl RatchetState {
             sender_chain,
             receiver_chains,
             previous_counter,
+            keychat_address_v2: _,
             max_forward_jumps: _, // not serialized; derived from session context
         } = self;
         session.root_key = root_key.key().to_vec();
@@ -135,6 +141,7 @@ impl SenderChain {
                 private_key,
             },
             chain_key,
+            keychat_address_seed: chain.keychat_address_seed.clone(),
         })
     }
 
@@ -144,6 +151,7 @@ impl SenderChain {
             sender_ratchet_key_private: self.ratchet_key.private_key.serialize().to_vec(),
             chain_key: Some(self.chain_key.to_pb()),
             message_keys: vec![],
+            keychat_address_seed: self.keychat_address_seed.clone(),
         }
     }
 }
@@ -282,13 +290,13 @@ impl RatchetState {
 
         // Receiving half-step: root_key + DH(our_sender, their_ephemeral)
         let current_root_key = self.take_root_key();
-        let (new_root_key, receiver_chain_key) =
-            current_root_key.create_chain(their_ephemeral, &sender_private_key)?;
+        let (new_root_key, receiver_chain_key, receiver_seed) = current_root_key
+            .create_chain_with_address_seed(their_ephemeral, &sender_private_key)?;
 
         // Sending half-step: new_root_key + DH(new_ephemeral, their_ephemeral)
         let new_sender_key = KeyPair::generate(csprng);
-        let (final_root_key, sender_chain_key) =
-            new_root_key.create_chain(their_ephemeral, &new_sender_key.private_key)?;
+        let (final_root_key, sender_chain_key, sender_seed) = new_root_key
+            .create_chain_with_address_seed(their_ephemeral, &new_sender_key.private_key)?;
 
         // Record the previous sender chain counter before we replace it.
         let current_index = self
@@ -306,6 +314,11 @@ impl RatchetState {
             sender_ratchet_key_private: vec![],
             chain_key: Some(receiver_chain_key.to_pb()),
             message_keys: vec![],
+            keychat_address_seed: if self.keychat_address_v2 {
+                receiver_seed.to_vec()
+            } else {
+                vec![]
+            },
         });
         while self.receiver_chains.len() > consts::MAX_RECEIVER_CHAINS {
             self.receiver_chains.remove(0);
@@ -314,6 +327,11 @@ impl RatchetState {
         self.sender_chain = Some(SenderChain {
             ratchet_key: new_sender_key,
             chain_key: sender_chain_key,
+            keychat_address_seed: if self.keychat_address_v2 {
+                sender_seed.to_vec()
+            } else {
+                vec![]
+            },
         });
 
         Ok(receiver_chain_key)
