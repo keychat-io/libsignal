@@ -170,6 +170,9 @@ impl ChainKey {
     }
 }
 
+/// KC-ADDR-V2: HKDF label of Keychat's receive-address seed.
+pub(crate) const KEYCHAT_ADDRESS_V2_LABEL: &[u8] = b"keychat/addr/v2";
+
 #[derive(Clone, Debug)]
 pub(crate) struct RootKey {
     key: [u8; 32],
@@ -189,12 +192,31 @@ impl RootKey {
         their_ratchet_key: &PublicKey,
         our_ratchet_key: &PrivateKey,
     ) -> Result<(RootKey, ChainKey)> {
+        let (root_key, chain_key, _) =
+            self.create_chain_with_address_seed(their_ratchet_key, our_ratchet_key)?;
+        Ok((root_key, chain_key))
+    }
+
+    /// KC-ADDR-V2: one DH ratchet step, plus Keychat's receive-address seed
+    /// for the new chain. The seed uses the same HKDF inputs as the root-key
+    /// update (salt = this root key, ikm = DH) with its own label, so both
+    /// sides get it at the same step. PQXDH root keys carry the Kyber secret,
+    /// so a quantum attacker who recovers the DH cannot recompute the seed.
+    /// Only the seed leaves libsignal; the root key stays inside.
+    pub(crate) fn create_chain_with_address_seed(
+        self,
+        their_ratchet_key: &PublicKey,
+        our_ratchet_key: &PrivateKey,
+    ) -> Result<(RootKey, ChainKey, [u8; 32])> {
         let shared_secret = our_ratchet_key.calculate_agreement(their_ratchet_key)?;
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&self.key), &shared_secret);
         let (root_key, chain_key, []) = derive_arrays(|bytes| {
-            hkdf::Hkdf::<sha2::Sha256>::new(Some(&self.key), &shared_secret)
-                .expand(b"WhisperRatchet", bytes)
+            hkdf.expand(b"WhisperRatchet", bytes)
                 .expect("valid output length")
         });
+        let mut address_seed = [0u8; 32];
+        hkdf.expand(KEYCHAT_ADDRESS_V2_LABEL, &mut address_seed)
+            .expect("valid output length");
 
         Ok((
             RootKey { key: root_key },
@@ -202,6 +224,7 @@ impl RootKey {
                 key: chain_key,
                 index: 0,
             },
+            address_seed,
         ))
     }
 }
@@ -215,6 +238,79 @@ impl fmt::Display for RootKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // KC-ADDR-V2
+    #[test]
+    fn address_seed_shares_inputs_with_the_root_key_update() -> Result<()> {
+        let mut rng = rand::rng();
+        let ours = crate::KeyPair::generate(&mut rng);
+        let theirs = crate::KeyPair::generate(&mut rng);
+        let root = RootKey::new([7u8; 32]);
+
+        let (plain_root, plain_chain) = root
+            .clone()
+            .create_chain(&theirs.public_key, &ours.private_key)?;
+        let (root_a, chain_a, seed_a) = root
+            .clone()
+            .create_chain_with_address_seed(&theirs.public_key, &ours.private_key)?;
+        // The other side of the same DH step gets the same seed.
+        let (root_b, chain_b, seed_b) = root
+            .clone()
+            .create_chain_with_address_seed(&ours.public_key, &theirs.private_key)?;
+
+        // The ratchet itself is unchanged.
+        assert_eq!(plain_root.key(), root_a.key());
+        assert_eq!(plain_chain.key(), chain_a.key());
+        assert_eq!(root_a.key(), root_b.key());
+        assert_eq!(chain_a.key(), chain_b.key());
+        assert_eq!(seed_a, seed_b);
+
+        // HKDF(salt = root key, ikm = DH, info = "keychat/addr/v2").
+        let dh = ours.private_key.calculate_agreement(&theirs.public_key)?;
+        let mut expected = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&[7u8; 32]), &dh)
+            .expand(b"keychat/addr/v2", &mut expected)
+            .expect("valid output length");
+        assert_eq!(seed_a, expected);
+
+        // Separated from the root and chain keys, and bound to the root key.
+        assert_ne!(&seed_a, root_a.key());
+        assert_ne!(&seed_a, chain_a.key());
+        let (_, _, other_root_seed) = RootKey::new([8u8; 32])
+            .create_chain_with_address_seed(&theirs.public_key, &ours.private_key)?;
+        assert_ne!(seed_a, other_root_seed);
+        Ok(())
+    }
+
+    #[test]
+    fn address_seed_root_and_chain_known_answer() -> Result<()> {
+        // The RFC 7748 section 6.1 X25519 test key pair and shared secret.
+        // The expected root and chain bytes are independently calculated with
+        // the original WhisperRatchet HKDF inputs and output split.
+        let private = PrivateKey::deserialize(
+            &hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .expect("hex"),
+        )?;
+        let public = PublicKey::deserialize(
+            &hex::decode("05de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .expect("hex"),
+        )?;
+        let (root, chain, seed) =
+            RootKey::new([7; 32]).create_chain_with_address_seed(&public, &private)?;
+        assert_eq!(
+            hex::encode(root.key()),
+            "664d836e8fea11db7f6fc7b4ad7abcc549dd15e96f26450923925ec49525c57d"
+        );
+        assert_eq!(
+            hex::encode(chain.key()),
+            "00c119922ce865eb2c337da9c33f814bc38a23d079d1645572c5028b847fc149"
+        );
+        assert_eq!(
+            hex::encode(seed),
+            "4f3d553f82212ec7f977e75dd2b8d1cb5af382f6bb9c285e6cebde6eae19db56"
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_chain_key_derivation() -> Result<()> {

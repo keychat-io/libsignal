@@ -708,14 +708,17 @@ fn get_or_create_chain_key<R: Rng + CryptoRng>(
 
     let root_key = state.root_key()?;
     let our_ephemeral = state.sender_ratchet_private_key()?;
-    let receiver_chain = root_key.create_chain(their_ephemeral, &our_ephemeral)?;
+    let receiver_chain =
+        root_key.create_chain_with_address_seed(their_ephemeral, &our_ephemeral)?;
     let our_new_ephemeral = KeyPair::generate(csprng);
     let sender_chain = receiver_chain
         .0
-        .create_chain(their_ephemeral, &our_new_ephemeral.private_key)?;
+        .clone()
+        .create_chain_with_address_seed(their_ephemeral, &our_new_ephemeral.private_key)?;
 
     state.set_root_key(&sender_chain.0);
     state.add_receiver_chain(their_ephemeral, &receiver_chain.1);
+    state.set_receiver_chain_address_seed(their_ephemeral, &receiver_chain.2);
 
     let current_index = state.get_sender_chain_key()?.index();
     let previous_index = if current_index > 0 {
@@ -725,6 +728,7 @@ fn get_or_create_chain_key<R: Rng + CryptoRng>(
     };
     state.set_previous_counter(previous_index);
     state.set_sender_chain(&our_new_ephemeral, &sender_chain.1);
+    state.set_sender_chain_address_seed(&sender_chain.2);
 
     Ok(receiver_chain.1)
 }
